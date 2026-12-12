@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.4
+// @version      0.5.5
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -402,11 +402,20 @@
   }
 
   function getMediaPlaybackRate(video, player) {
-    if (player) {
-      const pr = Number(player.playbackRate);
+    const pr = player ? Number(player.playbackRate) : NaN;
+    const vr = video ? Number(video.playbackRate) : NaN;
+    // MediaStream 模式下 <video>.playbackRate 永远为 1，必须读 player.playbackRate；
+    // 普通 <video> 模式下倍速插件（如 Global Speed）会直接改 video.playbackRate，优先取实际生效的倍速
+    if (video && video.srcObject) {
       if (Number.isFinite(pr) && pr > 0) return Math.max(0.25, pr);
+      return 1;
     }
-    return Math.max(0.25, (video && Number(video.playbackRate)) || 1);
+    if (Number.isFinite(vr) && vr > 0 && Math.abs(vr - 1) > 0.01) {
+      return Math.max(0.25, vr);
+    }
+    if (Number.isFinite(pr) && pr > 0) return Math.max(0.25, pr);
+    if (Number.isFinite(vr) && vr > 0) return Math.max(0.25, vr);
+    return 1;
   }
 
   function isMediaPaused(video, player) {
@@ -609,7 +618,7 @@
       this.boundPlayer = null;
       this.stage = null;
       this.itemId = null;
-      this.lanes = []; // Array<Array<{ startSec, totalDur, width, stageW, el }>>
+      this.lanes = []; // Array<Array<{ startWall, totalDur, width, stageW, el }>>
       this.renderedIds = new Set();
       this.handledIds = new Set(); // 已判定过的弹幕（含满轨跳过的），防止之后在屏幕中间凭空蹦出来
       this.lastEmitTime = null;
@@ -617,6 +626,8 @@
       this.lastRebuildTime = null;
       this.lastRebuildAt = 0;
       this.lastPlaybackRate = 1;
+      this.cached1xDur = null;
+      this.cachedSpeedSetting = null;
       this.resizeObserver = null;
       this.tickTimer = null;
       this.boundHandlers = null;
@@ -780,8 +791,8 @@
         if (!this.video) return;
         const nextRate = this.getPlaybackRate();
         if (Math.abs(nextRate - this.lastPlaybackRate) < 0.001) return;
+        // 弹幕保持 1x 恒定可读速度，切倍速时无需清屏重画（避免闪屏），新弹幕会自动按新倍速调稀疏度
         this.lastPlaybackRate = nextRate;
-        this.rebuildAt(this.getCurrentTime());
       };
 
       const onTimeUpdate = () => {
@@ -860,6 +871,8 @@
       this.lastEmitTime = null;
       this.lastRebuildTime = null;
       this.lastRebuildAt = 0;
+      this.cached1xDur = null;
+      this.cachedSpeedSetting = null;
       this.boundHandlers = null;
     }
 
@@ -873,8 +886,6 @@
         const curRate = this.getPlaybackRate();
         if (Math.abs(curRate - this.lastPlaybackRate) >= 0.001) {
           this.lastPlaybackRate = curRate;
-          this.rebuildAt(this.getCurrentTime());
-          return;
         }
         this.syncVisibility();
         this.emitWindow(this.getCurrentTime());
@@ -1132,23 +1143,23 @@
     /**
      * 检查新弹幕放在某条轨道上是否会与该轨道里已有弹幕重叠或追尾
      * 对齐抖音原生 danmu.js addBulletV2：结合在屏弹幕真实 DOM 位置 + 悬停冻轨 + 速度追尾校验
+     * 弹幕始终按墙钟 1x 原速飘过（不随视频倍速加速），因此碰撞计算统一采用墙钟 nowWall
      */
-    willCollide(existing, cand, ct, stageW) {
-      const GAP = 40;
+    willCollide(existing, cand, nowWall, stageW, gap = 40) {
       const exSpeed = (stageW + existing.width) / existing.totalDur;
-      const mathExLeft = stageW - (ct - existing.startSec) * exSpeed;
-      // 结合真实 DOM 位置（防止单条悬停暂停或缓冲造成的时钟漂移），取更靠右的保守值
+      const mathExLeft = stageW - (nowWall - existing.startWall) * exSpeed;
+      // 结合真实 DOM 位置（防止单条悬停暂停、视频暂停或缓冲造成的时钟漂移），取更靠右的保守值
       const exLeft = Number.isFinite(existing.actualLeft)
         ? Math.max(mathExLeft, existing.actualLeft)
         : mathExLeft;
       const exRight = exLeft + existing.width;
 
       const cSpeed = (stageW + cand.width) / cand.totalDur;
-      const cLeft = stageW - (ct - cand.startSec) * cSpeed;
+      const cLeft = stageW - (nowWall - cand.startWall) * cSpeed;
       const cRight = cLeft + cand.width;
 
-      // 1. 当前时刻水平方向是否重叠（含安全间距 GAP）
-      if (exLeft < cRight + GAP && cLeft < exRight + GAP) {
+      // 1. 当前时刻水平方向是否重叠（含安全间距 gap）
+      if (exLeft < cRight + gap && cLeft < exRight + gap) {
         return true;
       }
 
@@ -1162,7 +1173,7 @@
 
       if (back.speed > front.speed) {
         const frontRemainTime = Math.max(0, front.right) / front.speed;
-        const backArriveLeftTime = (back.left - GAP) / back.speed;
+        const backArriveLeftTime = (back.left - gap) / back.speed;
         if (frontRemainTime > backArriveLeftTime) {
           return true;
         }
@@ -1170,14 +1181,14 @@
       return false;
     }
 
-    allocateLane(cand, ct, stageW, maxLanes) {
+    allocateLane(cand, nowWall, stageW, maxLanes, gap = 40) {
       // 清理已飞出屏幕或已卸载的旧记录
       for (let i = 0; i < maxLanes; i++) {
         if (!this.lanes[i]) this.lanes[i] = [];
         this.lanes[i] = this.lanes[i].filter((item) => {
           if (item.el && !item.el.isConnected) return false;
           if (Number.isFinite(item.actualRight)) return item.actualRight > 0;
-          return ct - item.startSec < item.totalDur;
+          return nowWall - item.startWall < item.totalDur;
         });
       }
 
@@ -1189,7 +1200,7 @@
         }
         let collided = false;
         for (let j = 0; j < lane.length; j++) {
-          if (this.willCollide(lane[j], cand, ct, stageW)) {
+          if (this.willCollide(lane[j], cand, nowWall, stageW, gap)) {
             collided = true;
             break;
           }
@@ -1207,12 +1218,14 @@
       if (this.stage.classList.contains('is-hidden')) return;
 
       const backfill = Boolean(options && options.backfill);
+      const pbr = this.getPlaybackRate();
 
       // 兼容短视频自动循环从结尾跳回 0s，以及 MediaStream 模式下未触发 seeking 的大跨度跳转
+      const forwardJumpThreshold = Math.max(3.0, 2.0 * pbr);
       if (
         !backfill &&
         Number.isFinite(this.lastEmitTime) &&
-        (ct < this.lastEmitTime - 1.0 || ct > this.lastEmitTime + 3.0)
+        (ct < this.lastEmitTime - 1.0 || ct > this.lastEmitTime + forwardJumpThreshold)
       ) {
         this.rebuildAt(ct);
         return;
@@ -1235,18 +1248,40 @@
       const layout = getNativeDanmakuLayout(this.xgEl, stageH, cfg, fallbackFontSize);
       const activeFontSize = layout.fontSize;
       const { baseDuration, dmPlayRate } = getNativeDanmakuTiming(this.xgEl, stageW, cfg.fallbackPxPerSec);
-      const baseDur = baseDuration / dmPlayRate;
-      const pbr = this.getPlaybackRate();
+      const rawDur = baseDuration / dmPlayRate;
+
+      // 弹幕始终保持 1x 原速飘过（不随视频或倍速插件加速）：
+      // 抖音自身 ratechange 监听会把原生 forceDuration 除以 playbackRate，这里还原/锁死 1x 基准时长
+      if (this.cachedSpeedSetting !== cfg.fallbackPxPerSec) {
+        this.cachedSpeedSetting = cfg.fallbackPxPerSec;
+        this.cached1xDur = null;
+      }
+      let baseDur = rawDur;
+      if (Math.abs(pbr - 1) < 0.05) {
+        this.cached1xDur = rawDur;
+      } else if (Number.isFinite(this.cached1xDur) && this.cached1xDur >= 4) {
+        baseDur = this.cached1xDur;
+      } else if (pbr > 1.05 && rawDur < 9.5 && rawDur * pbr >= 9.5 && rawDur * pbr <= 24) {
+        baseDur = rawDur * pbr;
+      }
+
       const laneHeight = layout.laneHeight;
       const topOffset = layout.topOffset;
       const maxLanes = layout.maxLanes;
+      const nowWall = performance.now() / 1000;
+      // 视频加速（pbr > 1）时自动拉大弹幕水平间距以适当抽稀（1x=40px, 1.5x=95px, 2x=150px, 3x=260px），
+      // 配合下面的高赞优先排序，自动只保留高赞/高分精选弹幕，避免倍速时满屏糊成一堵墙
+      const laneGap = pbr > 1.05
+        ? Math.min(320, Math.round(40 + (pbr - 1) * 110))
+        : 40;
 
       // 区分两种模式：
-      // - backfill=true（仅 seek/切换视频/缩放时）：向前倒推 [ct - baseDur, ct] 一次性铺好当前画面快照
+      // - backfill=true（仅 seek/切换视频/缩放时）：按 1x 墙钟穿越时长对应的视频区间 [ct - baseDur * pbr, ct] 一次性铺好快照
       // - backfill=false（正常播放期间）：只取刚刚到点的新弹幕，从屏幕最右边缘平滑滑入，绝不在画面中间凭空蹦出
       const prevT = Number.isFinite(this.lastEmitTime) ? this.lastEmitTime : ct;
-      const streamStart = Math.max(ct - 0.8, Math.min(prevT, ct) - 0.05);
-      const windowStart = backfill ? ct - baseDur : streamStart;
+      const maxStreamLookback = 0.8 * Math.max(1, pbr);
+      const streamStart = Math.max(ct - maxStreamLookback, Math.min(prevT, ct) - 0.05);
+      const windowStart = backfill ? ct - baseDur * pbr : streamStart;
       this.lastEmitTime = ct;
 
       const pending = [];
@@ -1323,28 +1358,26 @@
       // 第 3 步（一次性批量算坐标 + 分配轨道 + 写入 CSS 变量启动动画）
       for (const entry of nodes) {
         const { item, el, width } = entry;
-        // 正常播放模式统一从屏幕最右边缘外侧（elapsed=0, startX=stageW）平滑滑入，彻底杜绝闪现割裂感；
-        // 仅在 seek/切视频的 backfill 铺屏模式按真实已走时间定格在画面中间
-        const elapsed = backfill ? Math.max(0, ct - item.time) : 0;
-        const effectiveStartSec = backfill ? item.time : ct;
-        // 精确对齐抖音原版公式：速度 = (stageW + width) / baseDur，总穿越时间固定为 baseDur
+        // 正常播放模式统一从屏幕最右边缘外侧（elapsedWall=0, startX=stageW）平滑滑入；
+        // 铺屏模式按墙钟已过时长 (ct - item.time) / pbr 算半路坐标，且无论视频几倍速，弹幕均按 1x 原速飘过
+        const elapsedWall = backfill ? Math.max(0, (ct - item.time) / pbr) : 0;
         const totalDur = baseDur;
-        if (elapsed >= totalDur) {
+        if (elapsedWall >= totalDur) {
           el.remove();
           continue;
         }
 
-        const cand = { startSec: effectiveStartSec, totalDur, width, stageW, el };
-        const laneIdx = this.allocateLane(cand, ct, stageW, maxLanes);
+        const cand = { startWall: nowWall - elapsedWall, totalDur, width, stageW, el };
+        const laneIdx = this.allocateLane(cand, nowWall, stageW, maxLanes, laneGap);
         if (laneIdx === -1) {
           el.remove();
           continue;
         }
 
-        const progress = Math.max(0, elapsed / totalDur);
+        const progress = Math.max(0, elapsedWall / totalDur);
         const startX = stageW - progress * (stageW + width);
         const remainDist = startX + width;
-        const remainDur = Math.max(0.05, (totalDur - elapsed) / pbr);
+        const remainDur = Math.max(0.05, totalDur - elapsedWall);
 
         el.style.top = `${topOffset + laneIdx * laneHeight}px`;
         el.style.setProperty('--x', `${startX.toFixed(1)}px`);
