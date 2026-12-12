@@ -1269,11 +1269,6 @@
       const topOffset = layout.topOffset;
       const maxLanes = layout.maxLanes;
       const nowWall = performance.now() / 1000;
-      // 视频加速（pbr > 1）时自动拉大弹幕水平间距以适当抽稀（1x=40px, 1.5x=95px, 2x=150px, 3x=260px），
-      // 配合下面的高赞优先排序，自动只保留高赞/高分精选弹幕，避免倍速时满屏糊成一堵墙
-      const laneGap = pbr > 1.05
-        ? Math.min(320, Math.round(40 + (pbr - 1) * 110))
-        : 40;
 
       // 区分两种模式：
       // - backfill=true（仅 seek/切换视频/缩放时）：按 1x 墙钟穿越时长对应的视频区间 [ct - baseDur * pbr, ct] 一次性铺好快照
@@ -1368,7 +1363,7 @@
         }
 
         const cand = { startWall: nowWall - elapsedWall, totalDur, width, stageW, el };
-        const laneIdx = this.allocateLane(cand, nowWall, stageW, maxLanes, laneGap);
+        const laneIdx = this.allocateLane(cand, nowWall, stageW, maxLanes);
         if (laneIdx === -1) {
           el.remove();
           continue;

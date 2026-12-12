@@ -39,7 +39,7 @@
 
 ## 更新日志
 
-- **v0.5.5**：弹幕保持 1x 恒定可读原速（不再随抖音倍速或 Global Speed 等倍速插件加速，切换倍速零闪屏），并在视频加速时自动拉大水平间距智能抽稀，配合高赞优先排序只保留高赞精选弹幕。
+- **v0.5.5**：弹幕保持 1x 恒定可读原速（不再随抖音倍速或 Global Speed 等倍速插件加速，切换倍速零闪屏），依赖 5 轨防重叠 + 高赞优先自然限流。
 - **v0.5.4**：适配抖音新版 `.douyin-player`（Web Worker + `MediaStream` 软解播放器）——优先读取真实 `player.currentTime` / `player.playbackRate` / `player.paused` 并监听 `player` 事件，彻底消除 `MediaStream` 时钟漂移导致的每 32 秒空屏断层、弹幕成波爆发与倍速不同步问题。
 - **v0.5.3**：修复精选/搜索/主页等弹窗流内下滑切换视频时新视频被误暂停的问题——`pauseOccludedBackgroundVideos` 改为仅暂停弹窗外部的底层后台视频，跳过同弹窗内的相邻滑块，并优先锁定 `[data-e2e="feed-active-video"]`。
 - **v0.5.2**：修复 `/video/<id>` 独立视频详情页黑屏问题——不再篡改外层空包装 `<div>` 的 `position: relative`（避免内部 `position: absolute; height: 100%` 的 `.xgplayer` 高度塌陷为 0），改为自动选取已有定位上下文的容器挂载。
