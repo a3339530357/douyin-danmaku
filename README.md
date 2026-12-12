@@ -39,6 +39,7 @@
 
 ## 更新日志
 
+- **v0.5.4**：适配抖音新版 `.douyin-player`（Web Worker + `MediaStream` 软解播放器）——优先读取真实 `player.currentTime` / `player.playbackRate` / `player.paused` 并监听 `player` 事件，彻底消除 `MediaStream` 时钟漂移导致的每 32 秒空屏断层、弹幕成波爆发与倍速不同步问题。
 - **v0.5.3**：修复精选/搜索/主页等弹窗流内下滑切换视频时新视频被误暂停的问题——`pauseOccludedBackgroundVideos` 改为仅暂停弹窗外部的底层后台视频，跳过同弹窗内的相邻滑块，并优先锁定 `[data-e2e="feed-active-video"]`。
 - **v0.5.2**：修复 `/video/<id>` 独立视频详情页黑屏问题——不再篡改外层空包装 `<div>` 的 `position: relative`（避免内部 `position: absolute; height: 100%` 的 `.xgplayer` 高度塌陷为 0），改为自动选取已有定位上下文的容器挂载。
 - **v0.5.1**：修复按暂停时弹幕轻微回弹（向后退一小截）的 Chrome GPU 合成线程时间差问题——暂停前捕获运行中动画 `startTime` 并在提交帧前对齐真实时钟，同时避免无实际尺寸变化的 `ResizeObserver` / `ratechange` 误触发重排。

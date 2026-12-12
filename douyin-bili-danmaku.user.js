@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.3
+// @version      0.5.4
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -382,11 +382,39 @@
       // 暂停拖进度条时抖音会设 player.needStart = true 并 stop()，此时弹幕开关仍是开的
       if (player && player.needStart) return true;
       const dm = player && (player.danmaku || player.danmu);
-      if (dm && dm.main && dm.main._status === 'closed' && !(video && video.paused)) {
+      if (dm && dm.main && dm.main._status === 'closed' && !isMediaPaused(video, player)) {
         return false;
       }
     }
     return true;
+  }
+
+  // 新版 .douyin-player 通过 Web Worker 软解并以 MediaStream 喂给 <video>，
+  // 此时 video.currentTime 是流存活时长（会与真实进度漂移 ±10 秒）、video.playbackRate 永远为 1；
+  // 必须优先读取抖音播放器内核真实的 player.currentTime / player.playbackRate / player.paused！
+  function getMediaTime(video, player) {
+    if (player && Number.isFinite(Number(player.currentTime))) {
+      const pct = Number(player.currentTime);
+      if (video && video.srcObject) return pct;
+      if (pct > 0 || !video || !Number.isFinite(video.currentTime)) return pct;
+    }
+    return video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  }
+
+  function getMediaPlaybackRate(video, player) {
+    if (player) {
+      const pr = Number(player.playbackRate);
+      if (Number.isFinite(pr) && pr > 0) return Math.max(0.25, pr);
+    }
+    return Math.max(0.25, (video && Number(video.playbackRate)) || 1);
+  }
+
+  function isMediaPaused(video, player) {
+    if (video && video.srcObject && player && typeof player.paused === 'boolean') {
+      return player.paused;
+    }
+    if (video && typeof video.paused === 'boolean') return video.paused;
+    return Boolean(player && player.paused);
   }
 
   function getPlayerEl(video) {
@@ -577,6 +605,8 @@
     constructor() {
       this.video = null;
       this.xgEl = null;
+      this.player = null;
+      this.boundPlayer = null;
       this.stage = null;
       this.itemId = null;
       this.lanes = []; // Array<Array<{ startSec, totalDur, width, stageW, el }>>
@@ -586,9 +616,74 @@
       this.lastSeekAt = 0;
       this.lastRebuildTime = null;
       this.lastRebuildAt = 0;
+      this.lastPlaybackRate = 1;
       this.resizeObserver = null;
       this.tickTimer = null;
       this.boundHandlers = null;
+    }
+
+    getPlayer() {
+      if (this.player) return this.player;
+      if (this.xgEl) {
+        const p = findPlayerInstance(this.xgEl);
+        if (p) {
+          this.player = p;
+          if (this.boundHandlers && this.boundPlayer !== p) {
+            this.bindPlayerEvents(p);
+          }
+        }
+      }
+      return this.player;
+    }
+
+    getCurrentTime() {
+      return getMediaTime(this.video, this.getPlayer());
+    }
+
+    getPlaybackRate() {
+      return getMediaPlaybackRate(this.video, this.getPlayer());
+    }
+
+    isPaused() {
+      return isMediaPaused(this.video, this.getPlayer());
+    }
+
+    unbindPlayerEvents() {
+      const p = this.boundPlayer;
+      const h = this.boundHandlers;
+      if (p && h && typeof p.off === 'function') {
+        try {
+          p.off('play', h.onPlay);
+          p.off('playing', h.onPlay);
+          p.off('pause', h.onPause);
+          p.off('waiting', h.onPause);
+          p.off('seeking', h.onSeek);
+          p.off('seeked', h.onSeek);
+          p.off('ratechange', h.onRateChange);
+          p.off('changePlayRate', h.onRateChange);
+          p.off('timeupdate', h.onTimeUpdate);
+        } catch {}
+      }
+      this.boundPlayer = null;
+    }
+
+    bindPlayerEvents(player) {
+      if (!player || player === this.boundPlayer || !this.boundHandlers) return;
+      this.unbindPlayerEvents();
+      if (typeof player.on !== 'function') return;
+      const h = this.boundHandlers;
+      try {
+        player.on('play', h.onPlay);
+        player.on('playing', h.onPlay);
+        player.on('pause', h.onPause);
+        player.on('waiting', h.onPause);
+        player.on('seeking', h.onSeek);
+        player.on('seeked', h.onSeek);
+        player.on('ratechange', h.onRateChange);
+        player.on('changePlayRate', h.onRateChange);
+        player.on('timeupdate', h.onTimeUpdate);
+        this.boundPlayer = player;
+      } catch {}
     }
 
     attach(video) {
@@ -605,12 +700,17 @@
         this.stage.parentElement === mountParent
       ) {
         this.xgEl = xgEl;
+        const freshPlayer = findPlayerInstance(xgEl);
+        if (freshPlayer && freshPlayer !== this.player) {
+          this.player = freshPlayer;
+          this.bindPlayerEvents(freshPlayer);
+        }
         const nextId = getAwemeIdForVideo(video);
         if (nextId && nextId !== this.itemId) {
           this.itemId = nextId;
           slurpFromPlayerDanmaku(xgEl, this.itemId);
           muteNativeDanmakuRenderer(xgEl);
-          this.rebuildAt(video.currentTime);
+          this.rebuildAt(this.getCurrentTime());
         } else if (this.itemId) {
           slurpFromPlayerDanmaku(xgEl, this.itemId);
           muteNativeDanmakuRenderer(xgEl);
@@ -623,13 +723,14 @@
 
       this.video = video;
       this.xgEl = xgEl;
+      this.player = findPlayerInstance(xgEl);
       this.itemId = getAwemeIdForVideo(video);
       slurpFromPlayerDanmaku(xgEl, this.itemId);
       muteNativeDanmakuRenderer(xgEl);
 
       const stage = document.createElement('div');
       stage.className = 'dy-bili-dm-stage';
-      if (video.paused) stage.classList.add('is-paused');
+      if (this.isPaused()) stage.classList.add('is-paused');
       // 事件委托：点击弹幕文字或右侧点赞按钮时，直接调用抖音原版点赞逻辑并同步本地缓存
       stage.addEventListener('click', (e) => this.handleStageClick(e));
       stage.addEventListener('dblclick', (e) => {
@@ -640,14 +741,14 @@
       mountParent.appendChild(stage);
       this.stage = stage;
 
-      // 绑定原生 video 事件
+      // 绑定原生 video 事件 + 抖音播放器实例事件（兼容 MediaStream 软解播放器不触发原生 seek/ratechange 的问题）
       const onPlay = () => {
         if (!this.stage) return;
         this.stage.classList.remove('is-paused');
         this.syncVisibility();
         this.startTick();
         // 如果暂停期间刚到达了新数据，立刻补齐
-        this.emitWindow(this.video.currentTime);
+        this.emitWindow(this.getCurrentTime());
       };
 
       const onPause = () => {
@@ -656,7 +757,7 @@
 
       const onSeek = () => {
         if (!this.video) return;
-        const ct = this.video.currentTime;
+        const ct = this.getCurrentTime();
         this.lastSeekAt = Date.now();
         if (this.itemId) slurpFromPlayerDanmaku(this.xgEl, this.itemId);
         this.syncVisibility();
@@ -668,24 +769,24 @@
           Math.abs(ct - this.lastRebuildTime) < 0.08 &&
           Date.now() - this.lastRebuildAt < 450
         ) {
-          this.stage.classList.toggle('is-paused', this.video.paused);
+          this.stage.classList.toggle('is-paused', this.isPaused());
           return;
         }
         this.rebuildAt(ct);
       };
 
-      let lastPlaybackRate = video.playbackRate || 1;
+      this.lastPlaybackRate = this.getPlaybackRate();
       const onRateChange = () => {
         if (!this.video) return;
-        const nextRate = this.video.playbackRate || 1;
-        if (Math.abs(nextRate - lastPlaybackRate) < 0.001) return;
-        lastPlaybackRate = nextRate;
-        this.rebuildAt(this.video.currentTime);
+        const nextRate = this.getPlaybackRate();
+        if (Math.abs(nextRate - this.lastPlaybackRate) < 0.001) return;
+        this.lastPlaybackRate = nextRate;
+        this.rebuildAt(this.getCurrentTime());
       };
 
       const onTimeUpdate = () => {
-        if (!this.video || this.video.paused) return;
-        this.emitWindow(this.video.currentTime);
+        if (!this.video || this.isPaused()) return;
+        this.emitWindow(this.getCurrentTime());
       };
 
       this.boundHandlers = { onPlay, onPause, onSeek, onRateChange, onTimeUpdate };
@@ -697,6 +798,9 @@
       video.addEventListener('seeked', onSeek);
       video.addEventListener('ratechange', onRateChange);
       video.addEventListener('timeupdate', onTimeUpdate);
+      if (this.player) {
+        this.bindPlayerEvents(this.player);
+      }
 
       // 监听尺寸变化（仅在宽高真实变动 >4px 时才重排，避免切标签/挂载初触发导致暂停后弹幕跳动）
       if (typeof ResizeObserver !== 'undefined') {
@@ -713,15 +817,15 @@
             if (Math.abs(curW - lastStageW) <= 4 && Math.abs(curH - lastStageH) <= 4) return;
             lastStageW = curW;
             lastStageH = curH;
-            this.rebuildAt(this.video.currentTime);
+            this.rebuildAt(this.getCurrentTime());
           }, 120);
         });
         this.resizeObserver.observe(stage);
       }
 
       this.syncVisibility();
-      this.rebuildAt(video.currentTime);
-      if (!video.paused) this.startTick();
+      this.rebuildAt(this.getCurrentTime());
+      if (!this.isPaused()) this.startTick();
     }
 
     detach() {
@@ -730,6 +834,7 @@
         this.resizeObserver.disconnect();
         this.resizeObserver = null;
       }
+      this.unbindPlayerEvents();
       if (this.video && this.boundHandlers) {
         const h = this.boundHandlers;
         this.video.removeEventListener('play', h.onPlay);
@@ -746,6 +851,7 @@
       }
       this.video = null;
       this.xgEl = null;
+      this.player = null;
       this.stage = null;
       this.itemId = null;
       this.lanes = [];
@@ -760,12 +866,18 @@
     startTick() {
       if (this.tickTimer) return;
       this.tickTimer = setInterval(() => {
-        if (!this.video || this.video.paused) {
+        if (!this.video || this.isPaused()) {
           this.stopTick();
           return;
         }
+        const curRate = this.getPlaybackRate();
+        if (Math.abs(curRate - this.lastPlaybackRate) >= 0.001) {
+          this.lastPlaybackRate = curRate;
+          this.rebuildAt(this.getCurrentTime());
+          return;
+        }
         this.syncVisibility();
-        this.emitWindow(this.video.currentTime);
+        this.emitWindow(this.getCurrentTime());
       }, 150);
     }
 
@@ -994,9 +1106,9 @@
       // 仅在暂停状态，或刚跳转到一个未缓存空白分段（舞台为空且 1.5s 内刚 seek）时才铺满当前画面；
       // 正常播放期间拉到新分段时只允许从屏幕最右侧滑入，绝不在画面中间凭空蹦出旧弹幕
       const allowBackfill =
-        this.video.paused ||
+        this.isPaused() ||
         (this.stage.children.length === 0 && Date.now() - this.lastSeekAt < 1500);
-      this.emitWindow(this.video.currentTime, { backfill: allowBackfill });
+      this.emitWindow(this.getCurrentTime(), { backfill: allowBackfill });
     }
 
     clearStage() {
@@ -1013,7 +1125,7 @@
       this.lastRebuildTime = ct;
       this.lastRebuildAt = Date.now();
       this.lastEmitTime = ct;
-      this.stage.classList.toggle('is-paused', this.video.paused);
+      this.stage.classList.toggle('is-paused', this.isPaused());
       this.emitWindow(ct, { backfill: true });
     }
 
@@ -1096,8 +1208,12 @@
 
       const backfill = Boolean(options && options.backfill);
 
-      // 兼容短视频自动循环从结尾跳回 0s（部分浏览器循环不触发 seeking）
-      if (!backfill && Number.isFinite(this.lastEmitTime) && ct < this.lastEmitTime - 1.0) {
+      // 兼容短视频自动循环从结尾跳回 0s，以及 MediaStream 模式下未触发 seeking 的大跨度跳转
+      if (
+        !backfill &&
+        Number.isFinite(this.lastEmitTime) &&
+        (ct < this.lastEmitTime - 1.0 || ct > this.lastEmitTime + 3.0)
+      ) {
         this.rebuildAt(ct);
         return;
       }
@@ -1120,7 +1236,7 @@
       const activeFontSize = layout.fontSize;
       const { baseDuration, dmPlayRate } = getNativeDanmakuTiming(this.xgEl, stageW, cfg.fallbackPxPerSec);
       const baseDur = baseDuration / dmPlayRate;
-      const pbr = Math.max(0.25, this.video.playbackRate || 1);
+      const pbr = this.getPlaybackRate();
       const laneHeight = layout.laneHeight;
       const topOffset = layout.topOffset;
       const maxLanes = layout.maxLanes;
@@ -1373,7 +1489,7 @@
         const curRaw = localStorage.getItem('danmakuConfig');
         if (curRaw !== lastDanmakuCfgRaw) {
           lastDanmakuCfgRaw = curRaw;
-          engine.rebuildAt(v.currentTime);
+          engine.rebuildAt(engine.getCurrentTime());
         }
       } catch {}
     } else if (engine.video && !document.contains(engine.video)) {
@@ -1415,12 +1531,21 @@
         handledSpaceDown = true;
         pauseOccludedBackgroundVideos(v);
 
-        if (v.paused) {
-          v.play().catch(() => {});
+        const player = v.srcObject ? findPlayerInstance(getPlayerEl(v)) : null;
+        if (isMediaPaused(v, player)) {
+          if (player && typeof player.play === 'function') {
+            Promise.resolve(player.play()).catch(() => {});
+          } else {
+            v.play().catch(() => {});
+          }
         } else {
           // 抢在抖音自身 pause 回调阻塞主线程前立刻定格弹幕舞台
           if (engine.video === v) engine.pauseStage();
-          v.pause();
+          if (player && typeof player.pause === 'function') {
+            player.pause();
+          } else {
+            v.pause();
+          }
         }
       },
       true
