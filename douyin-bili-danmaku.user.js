@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.6
+// @version      0.5.7
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播、默认画质优先超清 4K
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, instant Spacebar play/pause, and auto Ultra HD 4K default clarity
 // @author       BioBio
@@ -292,6 +292,25 @@
     return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)\b/.test(url);
   }
 
+  function isDanmakuConfGetUrl(url) {
+    return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/conf\/get\b/.test(url);
+  }
+
+  // 同步抖音服务端返回的弹幕速度档位（0=较慢 18s, 1=适中 14.4s, 2=较快 10.8s）
+  let syncedDanmakuSpeed = null;
+
+  function handleDanmakuConfResponseText(text) {
+    if (!text || text[0] !== '{') return;
+    try {
+      const json = JSON.parse(text);
+      const conf = Array.isArray(json?.conf_list) ? json.conf_list[0] : null;
+      const srvSpeed = Number(conf?.speed);
+      if (srvSpeed >= 1 && srvSpeed <= 3) {
+        syncedDanmakuSpeed = srvSpeed - 1;
+      }
+    } catch {}
+  }
+
   // 拦截 XMLHttpRequest（抖音 axios 走 XHR）
   const origXhrOpen = XMLHttpRequest.prototype.open;
   const origXhrSend = XMLHttpRequest.prototype.send;
@@ -307,6 +326,12 @@
       this.addEventListener('load', function () {
         if (this.status === 200 && typeof this.responseText === 'string') {
           handleDanmakuResponseText(url, this.responseText);
+        }
+      });
+    } else if (url && isDanmakuConfGetUrl(url)) {
+      this.addEventListener('load', function () {
+        if (this.status === 200 && typeof this.responseText === 'string') {
+          handleDanmakuConfResponseText(this.responseText);
         }
       });
     } else if (url && isDanmakuPostUrl(url)) {
@@ -347,17 +372,49 @@
             res.clone().text().then((txt) => handleDanmakuResponseText(url, txt)).catch(() => {});
           }
         }).catch(() => {});
+      } else if (url && isDanmakuConfGetUrl(url)) {
+        promise.then((res) => {
+          if (res && res.ok) {
+            res.clone().text().then((txt) => handleDanmakuConfResponseText(txt)).catch(() => {});
+          }
+        }).catch(() => {});
       }
       return promise;
     };
   }
 
   // ==================== 3. 读取抖音自带弹幕配置（透明度 / 字号 / 速度 / 区域 / 开关） ====================
+  // 抖音原版 1x 弹幕过屏基准时长常量表（单位：秒）：0=较慢(18.0s), 1=适中(14.4s), 2=较快(10.8s)
+  // 直接按原版常量表计算，彻底摆脱抖音原生 forceDuration 在倍速插件（如 Global Speed）切回 1x 时未复位造成的 2 倍速卡死问题
+  const NATIVE_1X_DURATION_MAP = { 0: 18, 1: 14.4, 2: 10.8 };
+
+  // 实时感知用户在抖音弹幕设置面板内点击切换「较慢 / 适中 / 较快 / 恢复默认」
+  // 注意字号行也存在「适中」，因此仅当同行/邻近容器包含「较慢」或「较快」时才把「适中」识别为速度档位
+  const SPEED_LABEL_MAP = { 较慢: 0, 适中: 1, 较快: 2, 恢复默认: 1 };
+  document.addEventListener(
+    'click',
+    (e) => {
+      const target = e.target;
+      if (!target || !target.closest) return;
+      if (!target.closest('.xgplayer, .douyin-player, [class*="danmaku"], [class*="Danmaku"], .semi-portal')) return;
+      const text = (target.textContent || '').trim();
+      if (!Object.prototype.hasOwnProperty.call(SPEED_LABEL_MAP, text)) return;
+      if (text === '适中') {
+        const rowText = (target.parentElement?.parentElement?.textContent || target.parentElement?.textContent || '');
+        if (!rowText.includes('较慢') && !rowText.includes('较快')) return;
+      }
+      syncedDanmakuSpeed = SPEED_LABEL_MAP[text];
+    },
+    true
+  );
+
   function readDanmakuConfig() {
     let cfg = { opacity: 80, area: 3, fontSize: 1, speed: 1 };
     try {
-      const raw = localStorage.getItem('danmakuConfig');
-      if (raw) cfg = Object.assign(cfg, JSON.parse(raw));
+      const liveRaw = localStorage.getItem('danmakuConfig');
+      if (liveRaw) cfg = Object.assign(cfg, JSON.parse(liveRaw));
+      const videoRaw = localStorage.getItem('player_danmaku');
+      if (videoRaw) cfg = Object.assign(cfg, JSON.parse(videoRaw));
     } catch {}
 
     const opacity = Math.max(0.15, Math.min(1, Number(cfg.opacity ?? 80) / 100));
@@ -366,11 +423,10 @@
     const areaRatio = areaMap[cfg.area] ?? 0.25;
     const fontMap = { 0: 20, 1: 25, 2: 30 };
     const fontSize = fontMap[cfg.fontSize] ?? 25;
-    // 兜底速度（px/s）：按实测 2560px / 14.4s ≈ 178 px/s 校准
-    const pxPerSecMap = { 0: 135, 1: 178, 2: 235 };
-    const fallbackPxPerSec = pxPerSecMap[cfg.speed] ?? 178;
+    const speedIdx = syncedDanmakuSpeed !== null ? syncedDanmakuSpeed : Number(cfg.speed ?? 1);
+    const baseDuration1x = NATIVE_1X_DURATION_MAP[speedIdx] ?? 14.4;
 
-    return { opacity, areaRatio, fontSize, fallbackPxPerSec };
+    return { opacity, areaRatio, fontSize, baseDuration1x };
   }
 
   // 直接读取抖音原版弹幕引擎当前的真实区域、行高、轨道数与字号
@@ -398,23 +454,6 @@
       : Math.max(1, Math.floor(usableH / laneHeight));
 
     return { fontSize, laneHeight, topOffset, maxLanes, areaStart, areaEnd };
-  }
-
-  // 直接读取抖音原版弹幕引擎当前的真实 duration（毫秒）与 playRate
-  function getNativeDanmakuTiming(xgEl, stageW, fallbackPxPerSec) {
-    const dm = findPlayerDanmaku(xgEl);
-    const main = dm && dm.main;
-    let durMs = main && Number(main.forceDuration);
-    if (!Number.isFinite(durMs) || durMs <= 0) {
-      const sample = (main && main.queue && main.queue[0]) || (main && main.data && main.data[0]);
-      durMs = sample && Number(sample.duration);
-    }
-    const baseDuration =
-      Number.isFinite(durMs) && durMs >= 3000 && durMs <= 40000
-        ? durMs / 1000
-        : Math.max(6, stageW / fallbackPxPerSec);
-    const dmPlayRate = main && Number(main.playRate) > 0 ? Number(main.playRate) : 1;
-    return { baseDuration, dmPlayRate };
   }
 
   function isDanmakuEnabled(xgEl, video) {
@@ -675,8 +714,6 @@
       this.lastRebuildTime = null;
       this.lastRebuildAt = 0;
       this.lastPlaybackRate = 1;
-      this.cached1xDur = null;
-      this.cachedSpeedSetting = null;
       this.resizeObserver = null;
       this.tickTimer = null;
       this.boundHandlers = null;
@@ -920,8 +957,6 @@
       this.lastEmitTime = null;
       this.lastRebuildTime = null;
       this.lastRebuildAt = 0;
-      this.cached1xDur = null;
-      this.cachedSpeedSetting = null;
       this.boundHandlers = null;
     }
 
@@ -1296,23 +1331,9 @@
       const fallbackFontSize = Number.isFinite(nativePrimaryFs) && nativePrimaryFs > 10 ? nativePrimaryFs : cfg.fontSize;
       const layout = getNativeDanmakuLayout(this.xgEl, stageH, cfg, fallbackFontSize);
       const activeFontSize = layout.fontSize;
-      const { baseDuration, dmPlayRate } = getNativeDanmakuTiming(this.xgEl, stageW, cfg.fallbackPxPerSec);
-      const rawDur = baseDuration / dmPlayRate;
-
-      // 弹幕始终保持 1x 原速飘过（不随视频或倍速插件加速）：
-      // 抖音自身 ratechange 监听会把原生 forceDuration 除以 playbackRate，这里还原/锁死 1x 基准时长
-      if (this.cachedSpeedSetting !== cfg.fallbackPxPerSec) {
-        this.cachedSpeedSetting = cfg.fallbackPxPerSec;
-        this.cached1xDur = null;
-      }
-      let baseDur = rawDur;
-      if (Math.abs(pbr - 1) < 0.05) {
-        this.cached1xDur = rawDur;
-      } else if (Number.isFinite(this.cached1xDur) && this.cached1xDur >= 4) {
-        baseDur = this.cached1xDur;
-      } else if (pbr > 1.05 && rawDur < 9.5 && rawDur * pbr >= 9.5 && rawDur * pbr <= 24) {
-        baseDur = rawDur * pbr;
-      }
+      // 弹幕始终按抖音原版 1x 基准时长（较慢 18s / 适中 14.4s / 较快 10.8s）飘过，
+      // 不依赖原生 forceDuration，彻底避免倍速插件（如 Global Speed）切回 1x 后抖音未复位导致弹幕卡死在 2 倍速
+      const baseDur = cfg.baseDuration1x;
 
       const laneHeight = layout.laneHeight;
       const topOffset = layout.topOffset;
@@ -1552,23 +1573,26 @@
     }
   }
 
-  let lastDanmakuCfgRaw = null;
-  try {
-    lastDanmakuCfgRaw = localStorage.getItem('danmakuConfig');
-  } catch {}
+  function readDanmakuCfgSnapshot() {
+    try {
+      return `${localStorage.getItem('player_danmaku') || ''}|${localStorage.getItem('danmakuConfig') || ''}`;
+    } catch {
+      return '';
+    }
+  }
+
+  let lastDanmakuCfgRaw = readDanmakuCfgSnapshot();
 
   function syncActiveVideo() {
     const v = getActiveVideo();
     if (v) {
       pauseOccludedBackgroundVideos(v);
       engine.attach(v);
-      try {
-        const curRaw = localStorage.getItem('danmakuConfig');
-        if (curRaw !== lastDanmakuCfgRaw) {
-          lastDanmakuCfgRaw = curRaw;
-          engine.rebuildAt(engine.getCurrentTime());
-        }
-      } catch {}
+      const curRaw = readDanmakuCfgSnapshot();
+      if (curRaw !== lastDanmakuCfgRaw) {
+        lastDanmakuCfgRaw = curRaw;
+        engine.rebuildAt(engine.getCurrentTime());
+      }
     } else if (engine.video && !document.contains(engine.video)) {
       engine.detach();
     }

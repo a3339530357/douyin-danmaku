@@ -39,6 +39,7 @@
 
 ## 更新日志
 
+- **v0.5.7**：修复搭配 Global Speed 等倍速插件在抖音新版 `.douyin-player` 上从 2 倍速切回 1 倍速后弹幕仍卡在 2 倍速的问题——不再依赖会被抖音倍速污染/卡死的原生 `forceDuration`，改为直接按抖音原版 1x 基准时长表（较慢 18s / 适中 14.4s / 较快 10.8s）结合服务端配置与面板档位精准驱动。
 - **v0.5.6**：新增默认画质优先「超清 4K」（替代原生默认「智能」）——在 `document-start` 写入抖音原生 `sessionStorage.MANUAL_SWITCH` 的 4K 偏好并拦截页面挂载时的清空复位，兼容 `.xgplayer` 与新版 `.douyin-player`；非 4K 视频由原版自动降级播放最高可用档位且不覆盖全局 4K 偏好，后续刷到 4K 视频直接 4K 起播，不影响用户手动改画质。
 - **v0.5.5**：弹幕保持 1x 恒定可读原速（不再随抖音倍速或 Global Speed 等倍速插件加速，切换倍速零闪屏），依赖 5 轨防重叠 + 高赞优先自然限流。
 - **v0.5.4**：适配抖音新版 `.douyin-player`（Web Worker + `MediaStream` 软解播放器）——优先读取真实 `player.currentTime` / `player.playbackRate` / `player.paused` 并监听 `player` 事件，彻底消除 `MediaStream` 时钟漂移导致的每 32 秒空屏断层、弹幕成波爆发与倍速不同步问题。
