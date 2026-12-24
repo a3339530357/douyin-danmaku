@@ -17,182 +17,77 @@
 // @grant        none
 // ==/UserScript==
 
-(function () {
+// 本文件由 build.mjs 自动生成。请修改 src/ 后运行 node build.mjs，不要直接改这里。
+(() => {
   'use strict';
-
-  // ==================== 0. 默认画质优先「超清 4K」（替代原生「智能」） ====================
-  // 抖音网页版（旧版 .xgplayer 与新版 .douyin-player）统一通过 sessionStorage.MANUAL_SWITCH 读取画质偏好，
-  // 且根节点挂载时会在 useEffect 中调用 sessionStorage.removeItem('MANUAL_SWITCH') 将默认画质清空回「智能」。
-  // 在 document-start 预设超清 4K 偏好并拦截抖音对该键的 removeItem 清空动作：
-  // - 当前视频提供 4K 时直接起播超清 4K，无黑屏/无二次切流；
-  // - 当前视频无 4K 时，抖音原生 BitrateSelector 与清晰度插件会自动降级为该视频可用的最高画质，且不覆盖全局 4K 偏好，后续刷到 4K 视频直接以 4K 起播；
-  // - 用户手动切换任意画质（含手动切回「智能」）走的是 setItem，完全不受影响。
-  const MANUAL_SWITCH_KEY = 'MANUAL_SWITCH';
-  const DEFAULT_4K_PREF = {
-    done: 1,
-    gearClarity: '20',
-    gearName: '超清 4K',
-    gearType: -2,
-    qualityType: 1,
-  };
-
-  function initDefault4KClarity() {
+  // src/config.js
+  var NATIVE_1X_DURATION_MAP = { 0: 18, 1: 14.4, 2: 10.8 };
+  var syncedDanmakuSpeed = null;
+  function handleDanmakuConfResponseText(text) {
+    if (!text || text[0] !== "{") return;
     try {
-      const ss = window.sessionStorage;
-      if (!ss) return;
-
-      if (!Storage.prototype.__dyBiliManualSwitchGuard) {
-        Storage.prototype.__dyBiliManualSwitchGuard = true;
-        const origRemoveItem = Storage.prototype.removeItem;
-        Storage.prototype.removeItem = function (key) {
-          if (key === MANUAL_SWITCH_KEY && this === ss) {
-            return;
-          }
-          return origRemoveItem.apply(this, arguments);
-        };
+      const json = JSON.parse(text);
+      const conf = Array.isArray(json?.conf_list) ? json.conf_list[0] : null;
+      const srvSpeed = Number(conf?.speed);
+      if (srvSpeed >= 1 && srvSpeed <= 3) {
+        syncedDanmakuSpeed = srvSpeed - 1;
       }
-
-      let existing = {};
-      try {
-        const raw = ss.getItem(MANUAL_SWITCH_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            existing = parsed;
-          }
+    } catch {
+    }
+  }
+  function installSpeedPanelListener() {
+    const SPEED_LABEL_MAP = { 较慢: 0, 适中: 1, 较快: 2, 恢复默认: 1 };
+    document.addEventListener(
+      "click",
+      (e) => {
+        const target = e.target;
+        if (!target || !target.closest) return;
+        if (!target.closest('.xgplayer, .douyin-player, [class*="danmaku"], [class*="Danmaku"], .semi-portal')) return;
+        const text = (target.textContent || "").trim();
+        if (!Object.prototype.hasOwnProperty.call(SPEED_LABEL_MAP, text)) return;
+        if (text === "适中") {
+          const rowText = target.parentElement?.parentElement?.textContent || target.parentElement?.textContent || "";
+          if (!rowText.includes("较慢") && !rowText.includes("较快")) return;
         }
-      } catch {}
-
-      ss.setItem(MANUAL_SWITCH_KEY, JSON.stringify(Object.assign(existing, DEFAULT_4K_PREF)));
-    } catch {}
+        syncedDanmakuSpeed = SPEED_LABEL_MAP[text];
+      },
+      true
+    );
+  }
+  function readDanmakuConfig() {
+    let cfg = { opacity: 80, area: 3, fontSize: 1, speed: 1 };
+    try {
+      const liveRaw = localStorage.getItem("danmakuConfig");
+      if (liveRaw) cfg = Object.assign(cfg, JSON.parse(liveRaw));
+      const videoRaw = localStorage.getItem("player_danmaku");
+      if (videoRaw) cfg = Object.assign(cfg, JSON.parse(videoRaw));
+    } catch {
+    }
+    const opacity = Math.max(0.15, Math.min(1, Number(cfg.opacity ?? 80) / 100));
+    const areaMap = { 0: 1, 1: 0.75, 2: 0.5, 3: 0.25 };
+    const areaRatio = areaMap[cfg.area] ?? 0.25;
+    const fontMap = { 0: 20, 1: 25, 2: 30 };
+    const fontSize = fontMap[cfg.fontSize] ?? 25;
+    const speedIdx = syncedDanmakuSpeed !== null ? syncedDanmakuSpeed : Number(cfg.speed ?? 1);
+    const baseDuration1x = NATIVE_1X_DURATION_MAP[speedIdx] ?? 14.4;
+    return { opacity, areaRatio, fontSize, baseDuration1x };
+  }
+  function readDanmakuCfgSnapshot() {
+    try {
+      return `${localStorage.getItem("player_danmaku") || ""}|${localStorage.getItem("danmakuConfig") || ""}`;
+    } catch {
+      return "";
+    }
   }
 
-  initDefault4KClarity();
-
-  // ==================== 1. 注入样式（B 站同款 CSS animation + 隐藏原弹幕层） ====================
-  function injectStyle() {
-    if (document.getElementById('dy-bili-dm-style')) return;
-    const style = document.createElement('style');
-    style.id = 'dy-bili-dm-style';
-    style.textContent = `
-      /* 视觉隐藏抖音原生弹幕层，同时保留其 DOM 让抖音自带的分段拉取逻辑照常工作 */
-      .xgplayer .danmu,
-      .xgplayer ~ .danmu,
-      .xgplayer xg-danmu,
-      .douyin-player .danmu,
-      .douyin-player ~ .danmu,
-      .basePlayerContainer > .danmu,
-      .slider-video > .danmu {
-        visibility: hidden !important;
-        opacity: 0 !important;
-        pointer-events: none !important;
-        contain: strict !important;
-      }
-
-      @keyframes dy-bili-roll {
-        0% {
-          transform: translate3d(0, 0, 0);
-        }
-        100% {
-          transform: translate3d(var(--tx), 0, 0);
-        }
-      }
-
-      .dy-bili-dm-stage {
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        bottom: 52px;
-        overflow: hidden;
-        pointer-events: none;
-        user-select: none;
-        contain: layout style paint;
-        z-index: 5;
-      }
-
-      .dy-bili-dm-stage.is-hidden {
-        display: none !important;
-      }
-
-      .dy-bili-dm-stage.is-paused .dy-bili-dm-item {
-        animation-play-state: paused !important;
-      }
-
-      .dy-bili-dm-item {
-        position: absolute;
-        top: 0;
-        left: var(--x, 100%);
-        white-space: nowrap;
-        display: inline-flex;
-        align-items: center;
-        pointer-events: auto;
-        cursor: pointer;
-        font-family: "PingFang SC", "PingFangSC-Regular", "Microsoft YaHei", sans-serif;
-        font-weight: 400;
-        color: #ffffff;
-        text-shadow: var(--primary-text-shadow, 1px 0 1px #000000, 0 1px 1px #000000, 0 -1px 1px #000000, -1px 0 1px #000000);
-        will-change: transform;
-        animation: dy-bili-roll var(--dur, 8s) linear forwards;
-      }
-
-      /* 鼠标划到单条弹幕上：仅该条瞬间暂停（0重排）并浮出原版半透明底 */
-      .dy-bili-dm-item:hover {
-        animation-play-state: paused !important;
-        z-index: 20;
-      }
-
-      .dy-bili-dm-item:hover [data-danmu-id] {
-        background: var(--primary-hover-color, rgba(0, 0, 0, 0.7));
-        border-radius: 999px;
-      }
-
-      /* 暂不开放举报按钮，仅保留原版最右侧点赞按钮 */
-      .dy-bili-dm-stage .reportIcon {
-        display: none !important;
-      }
-
-      .dy-bili-dm-fallback {
-        display: inline-flex;
-        align-items: center;
-      }
-
-      .dy-bili-dm-like {
-        display: inline-flex;
-        align-items: center;
-        margin-left: 12px;
-        gap: 2px;
-        color: #ffffff;
-        font-weight: 400;
-      }
-
-      .dy-bili-dm-like svg {
-        width: 1em;
-        height: 1em;
-        flex-shrink: 0;
-      }
-
-      .dy-bili-dm-item.is-self {
-        border: 1px solid rgba(255, 255, 255, 0.85);
-        border-radius: 999px;
-        padding: 1px 10px;
-      }
-    `;
-    (document.head || document.documentElement).appendChild(style);
+  // src/store.js
+  var danmakuStore = /* @__PURE__ */ new Map();
+  var MAX_CACHED_VIDEOS = 40;
+  var lastFetchedItemId = null;
+  var newDataListener = null;
+  function setNewDataListener(listener) {
+    newDataListener = listener;
   }
-
-  if (document.head) {
-    injectStyle();
-  } else {
-    document.addEventListener('DOMContentLoaded', injectStyle, { once: true });
-  }
-
-  // ==================== 2. 弹幕缓存池（按 itemId 持久化，拖进度条不清空） ====================
-  // Map<itemId, { byId: Map<string, BulletData>, list: BulletData[], dirty: boolean }>
-  const danmakuStore = new Map();
-  const MAX_CACHED_VIDEOS = 40;
-  let lastFetchedItemId = null;
-
   function getBucket(itemId) {
     if (!itemId) return null;
     const key = String(itemId);
@@ -202,41 +97,37 @@
         const oldestKey = danmakuStore.keys().next().value;
         if (oldestKey) danmakuStore.delete(oldestKey);
       }
-      bucket = { byId: new Map(), list: [], dirty: false };
+      bucket = { byId: /* @__PURE__ */ new Map(), list: [], dirty: false };
       danmakuStore.set(key, bucket);
     }
     return bucket;
   }
-
   function ingestDanmakuList(itemId, rawList) {
     if (!itemId || !Array.isArray(rawList) || rawList.length === 0) return;
     const bucket = getBucket(itemId);
     let added = 0;
-
     for (const raw of rawList) {
       if (!raw || !raw.text) continue;
       const id = String(raw.danmaku_id || raw.danmakuId || `${raw.offset_time}_${raw.text}`);
       const offsetMs = Number(raw.offset_time ?? raw.offsetTime ?? 0);
       if (!Number.isFinite(offsetMs) || offsetMs < 0) continue;
-
       const diggCount = Number(raw.digg_count ?? raw.diggCount ?? 0) || 0;
       const score = Number(raw.score ?? 0) || 0;
       const showDigg = Boolean(raw.show_digg ?? raw.showDigg ?? false);
-
       const prev = bucket.byId.get(id);
       if (!prev) {
         bucket.byId.set(id, {
           id,
           text: String(raw.text),
-          time: offsetMs / 1000,
+          time: offsetMs / 1e3,
           offsetMs,
-          userId: raw.user_id ?? raw.userId ?? '',
+          userId: raw.user_id ?? raw.userId ?? "",
           diggCount,
           showDigg: Boolean(showDigg),
           isAnchor: Boolean(raw.isAnchor),
           isLike: Boolean(raw.isLike || raw.digg_type === 1 || raw.diggType === 1),
           score,
-          isSelf: Boolean(raw._isSelf),
+          isSelf: Boolean(raw._isSelf)
         });
         added++;
       } else if (diggCount > prev.diggCount) {
@@ -244,14 +135,12 @@
         prev.showDigg = Boolean(showDigg);
       }
     }
-
     if (added > 0) {
       bucket.dirty = true;
       lastFetchedItemId = String(itemId);
-      engine.onNewData(String(itemId));
+      if (newDataListener) newDataListener(String(itemId));
     }
   }
-
   function getSortedBullets(itemId) {
     const bucket = danmakuStore.get(String(itemId));
     if (!bucket) return [];
@@ -262,224 +151,40 @@
     return bucket.list;
   }
 
-  function extractItemIdFromUrl(url) {
-    try {
-      const u = new URL(url, location.origin);
-      return u.searchParams.get('item_id') || u.searchParams.get('group_id') || null;
-    } catch {
-      return null;
-    }
-  }
-
-  function handleDanmakuResponseText(url, text) {
-    if (!text || text[0] !== '{') return;
-    try {
-      const json = JSON.parse(text);
-      const list = json && (json.danmaku_list || json.data?.danmaku_list);
-      if (!Array.isArray(list) || list.length === 0) return;
-      const itemId = extractItemIdFromUrl(url) || (list[0] && (list[0].item_id || list[0].itemId));
-      if (itemId) {
-        ingestDanmakuList(itemId, list);
-      }
-    } catch {}
-  }
-
-  function isDanmakuGetUrl(url) {
-    return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/(get_v2|list)\b/.test(url);
-  }
-
-  function isDanmakuPostUrl(url) {
-    return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)\b/.test(url);
-  }
-
-  function isDanmakuConfGetUrl(url) {
-    return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/conf\/get\b/.test(url);
-  }
-
-  // 同步抖音服务端返回的弹幕速度档位（0=较慢 18s, 1=适中 14.4s, 2=较快 10.8s）
-  let syncedDanmakuSpeed = null;
-
-  function handleDanmakuConfResponseText(text) {
-    if (!text || text[0] !== '{') return;
-    try {
-      const json = JSON.parse(text);
-      const conf = Array.isArray(json?.conf_list) ? json.conf_list[0] : null;
-      const srvSpeed = Number(conf?.speed);
-      if (srvSpeed >= 1 && srvSpeed <= 3) {
-        syncedDanmakuSpeed = srvSpeed - 1;
-      }
-    } catch {}
-  }
-
-  // 拦截 XMLHttpRequest（抖音 axios 走 XHR）
-  const origXhrOpen = XMLHttpRequest.prototype.open;
-  const origXhrSend = XMLHttpRequest.prototype.send;
-
-  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this.__dyDmUrl = typeof url === 'string' ? url : String(url || '');
-    return origXhrOpen.call(this, method, url, ...rest);
-  };
-
-  XMLHttpRequest.prototype.send = function (body) {
-    const url = this.__dyDmUrl;
-    if (url && isDanmakuGetUrl(url)) {
-      this.addEventListener('load', function () {
-        if (this.status === 200 && typeof this.responseText === 'string') {
-          handleDanmakuResponseText(url, this.responseText);
-        }
-      });
-    } else if (url && isDanmakuConfGetUrl(url)) {
-      this.addEventListener('load', function () {
-        if (this.status === 200 && typeof this.responseText === 'string') {
-          handleDanmakuConfResponseText(this.responseText);
-        }
-      });
-    } else if (url && isDanmakuPostUrl(url)) {
-      this.addEventListener('load', function () {
-        try {
-          if (this.status !== 200) return;
-          const params = new URLSearchParams(typeof body === 'string' ? body : '');
-          const text = params.get('text');
-          const itemId = params.get('item_id') || extractItemIdFromUrl(url);
-          const offsetTime = Number(params.get('offset_time') || 0);
-          if (text && itemId) {
-            ingestDanmakuList(itemId, [{
-              danmaku_id: `self_${Date.now()}`,
-              item_id: itemId,
-              text,
-              offset_time: offsetTime,
-              digg_count: 0,
-              show_digg: false,
-              score: 999999,
-              _isSelf: true,
-            }]);
-          }
-        } catch {}
-      });
-    }
-    return origXhrSend.call(this, body);
-  };
-
-  // 拦截 fetch（兜底）
-  const origFetch = window.fetch;
-  if (typeof origFetch === 'function') {
-    window.fetch = function (input, init) {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      const promise = origFetch.apply(this, arguments);
-      if (url && isDanmakuGetUrl(url)) {
-        promise.then((res) => {
-          if (res && res.ok) {
-            res.clone().text().then((txt) => handleDanmakuResponseText(url, txt)).catch(() => {});
-          }
-        }).catch(() => {});
-      } else if (url && isDanmakuConfGetUrl(url)) {
-        promise.then((res) => {
-          if (res && res.ok) {
-            res.clone().text().then((txt) => handleDanmakuConfResponseText(txt)).catch(() => {});
-          }
-        }).catch(() => {});
-      }
-      return promise;
-    };
-  }
-
-  // ==================== 3. 读取抖音自带弹幕配置（透明度 / 字号 / 速度 / 区域 / 开关） ====================
-  // 抖音原版 1x 弹幕过屏基准时长常量表（单位：秒）：0=较慢(18.0s), 1=适中(14.4s), 2=较快(10.8s)
-  // 直接按原版常量表计算，彻底摆脱抖音原生 forceDuration 在倍速插件（如 Global Speed）切回 1x 时未复位造成的 2 倍速卡死问题
-  const NATIVE_1X_DURATION_MAP = { 0: 18, 1: 14.4, 2: 10.8 };
-
-  // 实时感知用户在抖音弹幕设置面板内点击切换「较慢 / 适中 / 较快 / 恢复默认」
-  // 注意字号行也存在「适中」，因此仅当同行/邻近容器包含「较慢」或「较快」时才把「适中」识别为速度档位
-  const SPEED_LABEL_MAP = { 较慢: 0, 适中: 1, 较快: 2, 恢复默认: 1 };
-  document.addEventListener(
-    'click',
-    (e) => {
-      const target = e.target;
-      if (!target || !target.closest) return;
-      if (!target.closest('.xgplayer, .douyin-player, [class*="danmaku"], [class*="Danmaku"], .semi-portal')) return;
-      const text = (target.textContent || '').trim();
-      if (!Object.prototype.hasOwnProperty.call(SPEED_LABEL_MAP, text)) return;
-      if (text === '适中') {
-        const rowText = (target.parentElement?.parentElement?.textContent || target.parentElement?.textContent || '');
-        if (!rowText.includes('较慢') && !rowText.includes('较快')) return;
-      }
-      syncedDanmakuSpeed = SPEED_LABEL_MAP[text];
-    },
-    true
-  );
-
-  function readDanmakuConfig() {
-    let cfg = { opacity: 80, area: 3, fontSize: 1, speed: 1 };
-    try {
-      const liveRaw = localStorage.getItem('danmakuConfig');
-      if (liveRaw) cfg = Object.assign(cfg, JSON.parse(liveRaw));
-      const videoRaw = localStorage.getItem('player_danmaku');
-      if (videoRaw) cfg = Object.assign(cfg, JSON.parse(videoRaw));
-    } catch {}
-
-    const opacity = Math.max(0.15, Math.min(1, Number(cfg.opacity ?? 80) / 100));
-    // 抖音 danmakuConfig.area 实测枚举：0=全屏(1.0), 1=3/4屏(0.75), 2=半屏(0.5), 3=1/4屏(0.25)
-    const areaMap = { 0: 1.0, 1: 0.75, 2: 0.5, 3: 0.25 };
-    const areaRatio = areaMap[cfg.area] ?? 0.25;
-    const fontMap = { 0: 20, 1: 25, 2: 30 };
-    const fontSize = fontMap[cfg.fontSize] ?? 25;
-    const speedIdx = syncedDanmakuSpeed !== null ? syncedDanmakuSpeed : Number(cfg.speed ?? 1);
-    const baseDuration1x = NATIVE_1X_DURATION_MAP[speedIdx] ?? 14.4;
-
-    return { opacity, areaRatio, fontSize, baseDuration1x };
-  }
-
-  // 直接读取抖音原版弹幕引擎当前的真实区域、行高、轨道数与字号
+  // src/player.js
   function getNativeDanmakuLayout(xgEl, stageH, cfg, fallbackFontSize) {
     const dm = findPlayerDanmaku(xgEl);
     const areaCfg = dm && dm.config && dm.config.area;
     const ch = dm && dm.main && dm.main.channel;
-
     const areaStart = Number.isFinite(areaCfg?.start) ? Math.max(0, Math.min(0.9, areaCfg.start)) : 0;
     const areaEnd = Number.isFinite(areaCfg?.end) ? Math.max(areaStart + 0.1, Math.min(1, areaCfg.end)) : cfg.areaRatio;
-
     const nativeFs = dm && parseFloat(dm.fontSizeItem || dm.fontSize);
     const fontSize = Number.isFinite(nativeFs) && nativeFs > 10 ? nativeFs : fallbackFontSize;
-
     const nativeChannelSize = Number(ch?.channelHeight || dm?.config?.channelSize);
-    const laneHeight = Number.isFinite(nativeChannelSize) && nativeChannelSize >= 20
-      ? nativeChannelSize
-      : Math.round(fontSize * 1.35);
-
+    const laneHeight = Number.isFinite(nativeChannelSize) && nativeChannelSize >= 20 ? nativeChannelSize : Math.round(fontSize * 1.35);
     const topOffset = Math.round(stageH * areaStart) + 8;
     const usableH = Math.max(laneHeight, Math.floor(stageH * (areaEnd - areaStart)));
     const nativeCount = Number(ch?.channelCount);
-    const maxLanes = Number.isFinite(nativeCount) && nativeCount >= 1
-      ? nativeCount
-      : Math.max(1, Math.floor(usableH / laneHeight));
-
+    const maxLanes = Number.isFinite(nativeCount) && nativeCount >= 1 ? nativeCount : Math.max(1, Math.floor(usableH / laneHeight));
     return { fontSize, laneHeight, topOffset, maxLanes, areaStart, areaEnd };
   }
-
   function isDanmakuEnabled(xgEl, video) {
-    // 1. 优先看抖音控制栏的弹幕输入框：用户关闭弹幕开关时输入框会被隐藏/卸载
     if (xgEl) {
-      const inputBox = xgEl.querySelector('.danmakuInputContainer');
+      const inputBox = xgEl.querySelector(".danmakuInputContainer");
       if (inputBox) {
         const cs = getComputedStyle(inputBox);
-        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
-        // 输入框可见说明弹幕开关处于打开状态（即使暂停拖进度条导致原生 dm._status==='closed' 也不能隐藏）
+        if (cs.display === "none" || cs.visibility === "hidden") return false;
         return true;
       }
       const player = findPlayerInstance(xgEl);
-      // 暂停拖进度条时抖音会设 player.needStart = true 并 stop()，此时弹幕开关仍是开的
       if (player && player.needStart) return true;
       const dm = player && (player.danmaku || player.danmu);
-      if (dm && dm.main && dm.main._status === 'closed' && !isMediaPaused(video, player)) {
+      if (dm && dm.main && dm.main._status === "closed" && !isMediaPaused(video, player)) {
         return false;
       }
     }
     return true;
   }
-
-  // 新版 .douyin-player 通过 Web Worker 软解并以 MediaStream 喂给 <video>，
-  // 此时 video.currentTime 是流存活时长（会与真实进度漂移 ±10 秒）、video.playbackRate 永远为 1；
-  // 必须优先读取抖音播放器内核真实的 player.currentTime / player.playbackRate / player.paused！
   function getMediaTime(video, player) {
     if (player && Number.isFinite(Number(player.currentTime))) {
       const pct = Number(player.currentTime);
@@ -488,12 +193,9 @@
     }
     return video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
   }
-
   function getMediaPlaybackRate(video, player) {
     const pr = player ? Number(player.playbackRate) : NaN;
     const vr = video ? Number(video.playbackRate) : NaN;
-    // MediaStream 模式下 <video>.playbackRate 永远为 1，必须读 player.playbackRate；
-    // 普通 <video> 模式下倍速插件（如 Global Speed）会直接改 video.playbackRate，优先取实际生效的倍速
     if (video && video.srcObject) {
       if (Number.isFinite(pr) && pr > 0) return Math.max(0.25, pr);
       return 1;
@@ -505,63 +207,52 @@
     if (Number.isFinite(vr) && vr > 0) return Math.max(0.25, vr);
     return 1;
   }
-
   function isMediaPaused(video, player) {
-    if (video && video.srcObject && player && typeof player.paused === 'boolean') {
+    if (video && video.srcObject && player && typeof player.paused === "boolean") {
       return player.paused;
     }
-    if (video && typeof video.paused === 'boolean') return video.paused;
+    if (video && typeof video.paused === "boolean") return video.paused;
     return Boolean(player && player.paused);
   }
-
   function getPlayerEl(video) {
-    return (video && video.closest('.xgplayer, .douyin-player')) || null;
+    return video && video.closest(".xgplayer, .douyin-player") || null;
   }
-
   function findMountParent(video, playerEl) {
     if (!video) return null;
-    // 1. 搜索页卡片的 .douyin-player 自身就是相对定位容器（原生 .danmu 也在其内部）
-    if (playerEl && playerEl.classList.contains('douyin-player')) {
+    if (playerEl && playerEl.classList.contains("douyin-player")) {
       return playerEl;
     }
-    // 2. 仅当 playerEl.parentElement 本身就已经是定位容器（position !== 'static'）且有实际高度时才挂在其上；
-    //    绝不能给 /video/<id> 详情页里原本 position: static 的空包装 <div> 强加 position: relative，
-    //    否则会导致内部 position: absolute; height: 100% 的 .xgplayer 高度瞬间塌陷为 0（黑屏）！
     if (playerEl && playerEl.parentElement) {
       const parent = playerEl.parentElement;
-      if (getComputedStyle(parent).position !== 'static' && parent.getBoundingClientRect().height >= 100) {
+      if (getComputedStyle(parent).position !== "static" && parent.getBoundingClientRect().height >= 100) {
         return parent;
       }
     }
-    // 3. 其余场景（如 /video/<id> 详情页）：直接挂在已定位的 .xgplayer 自身（原生 .danmu 也在其内部）
-    if (playerEl && getComputedStyle(playerEl).position !== 'static') {
+    if (playerEl && getComputedStyle(playerEl).position !== "static") {
       return playerEl;
     }
-    // 4. 兜底向上找最近的已定位且有实际高度的祖先，绝不强行篡改抖音节点 position
-    let cur = (playerEl && playerEl.parentElement) || video.parentElement;
+    let cur = playerEl && playerEl.parentElement || video.parentElement;
     while (cur && cur !== document.body && cur !== document.documentElement) {
-      if (getComputedStyle(cur).position !== 'static' && cur.getBoundingClientRect().height >= 100) {
+      if (getComputedStyle(cur).position !== "static" && cur.getBoundingClientRect().height >= 100) {
         return cur;
       }
       cur = cur.parentElement;
     }
     return playerEl || video.parentElement;
   }
-
   function findPlayerInstance(playerEl) {
     if (!playerEl) return null;
-    // .douyin-player 的播放器实例挂在自身 fiber 上；.xgplayer 的挂在 parentElement 的 fiber 上
     const hosts = [playerEl, playerEl.parentElement].filter(Boolean);
     for (const host of hosts) {
-      const fk = Object.keys(host).find((k) => k.startsWith('__reactFiber'));
+      const fk = Object.keys(host).find((k) => k.startsWith("__reactFiber"));
       if (!fk) continue;
       let f = host[fk];
       for (let i = 0; f && i < 16; i++, f = f.return) {
         let st = f.memoizedState;
         for (let h = 0; st && h < 30; h++, st = st.next) {
           const val = st.memoizedState;
-          const cand = val && typeof val === 'object' && 'current' in val ? val.current : val;
-          if (cand && typeof cand === 'object' && 'plugins' in cand && 'config' in cand) {
+          const cand = val && typeof val === "object" && "current" in val ? val.current : val;
+          if (cand && typeof cand === "object" && "plugins" in cand && "config" in cand) {
             return cand;
           }
         }
@@ -569,25 +260,22 @@
     }
     return null;
   }
-
   function findPlayerDanmaku(xgEl) {
     const player = findPlayerInstance(xgEl);
-    return (player && (player.danmaku || player.danmu)) || null;
+    return player && (player.danmaku || player.danmu) || null;
   }
-
-  // 精准静音抖音原生弹幕渲染循环（拔掉建隐形 DOM 的画笔与 250ms 定时器，使原生层保持 0 节点/0 冗余开销），
-  // 同时完整保留原生分段拉取（main.data）、bulletCreateEl 样式钩子、配置同步与点赞 onClick 通道
   function muteNativeDanmakuRenderer(playerEl) {
     const dm = findPlayerDanmaku(playerEl);
     const main = dm && dm.main;
     if (!main) return;
-
     if (!main.__dyBiliMuted) {
       main.__dyBiliMuted = true;
       try {
-        if (typeof main._cancelTick === 'function') main._cancelTick();
-      } catch {}
-      const noop = () => {};
+        if (typeof main._cancelTick === "function") main._cancelTick();
+      } catch {
+      }
+      const noop = () => {
+      };
       main._startTick = noop;
       main._startTickV0 = noop;
       main._startTickV1 = noop;
@@ -595,16 +283,15 @@
       main.readDataV1 = noop;
       main.dataHandle = noop;
     }
-
-    // 清理挂载前原生引擎可能已插入的隐形弹幕节点，使隐藏 .danmu 层彻底归零
     if (Array.isArray(main.queue) && main.queue.length > 0) {
       const oldQueue = main.queue.slice();
       main.queue.length = 0;
       for (const b of oldQueue) {
         try {
-          if (b && typeof b.remove === 'function') b.remove(false);
+          if (b && typeof b.remove === "function") b.remove(false);
           else if (b && b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el);
-        } catch {}
+        } catch {
+        }
       }
     }
     const channels = main.channel && main.channel.channels;
@@ -618,8 +305,6 @@
       }
     }
   }
-
-  // 直接从抖音播放器内存里的 danmaku.main.data / queue 同步弹幕，作为 XHR 拦截的 100% 兜底
   function slurpFromPlayerDanmaku(xgEl, itemId) {
     if (!xgEl || !itemId) return;
     const dm = findPlayerDanmaku(xgEl);
@@ -632,14 +317,14 @@
         rawItems.push({
           danmaku_id: d.id,
           item_id: itemId,
-          user_id: d.user_id ?? '',
+          user_id: d.user_id ?? "",
           text: d.text,
           offset_time: d.start ?? extra.offsetTime ?? 0,
           digg_count: extra.diggCount ?? d.diggCount ?? 0,
           show_digg: extra.showDigg ?? d.showDigg ?? false,
           isAnchor: Boolean(extra.isAnchor),
           isLike: Boolean(extra.isLike),
-          score: d.score ?? 0,
+          score: d.score ?? 0
         });
       }
     }
@@ -651,14 +336,14 @@
         rawItems.push({
           danmaku_id: opt.id || b.id,
           item_id: itemId,
-          user_id: opt.user_id ?? '',
+          user_id: opt.user_id ?? "",
           text: opt.text,
           offset_time: opt.start ?? b.start ?? extra.offsetTime ?? 0,
           digg_count: extra.diggCount ?? 0,
           show_digg: extra.showDigg ?? false,
           isAnchor: Boolean(extra.isAnchor),
           isLike: Boolean(extra.isLike),
-          score: opt.score ?? 0,
+          score: opt.score ?? 0
         });
       }
     }
@@ -666,39 +351,35 @@
       ingestDanmakuList(itemId, rawItems);
     }
   }
-
   function getAwemeIdForVideo(video) {
     if (!video) return null;
-    // 1. DOM ancestor class video_<id>
     let cur = video;
     for (let i = 0; cur && i < 12; i++, cur = cur.parentElement) {
-      const cls = typeof cur.className === 'string' ? cur.className : '';
+      const cls = typeof cur.className === "string" ? cur.className : "";
       const m = cls.match(/\bvideo_(\d{15,22})\b/);
       if (m) return m[1];
     }
-    // 2. React player config
     const xg = getPlayerEl(video);
     const player = findPlayerInstance(xg);
     const cfgId = player?.config?.awemeInfo?.awemeId || player?.config?.awemeInfo?.aweme_id || player?.config?.vid;
     if (cfgId && /^\d{15,22}$/.test(String(cfgId))) return String(cfgId);
-    // 3. URL modal_id or /video/<id>
     try {
       const u = new URL(location.href);
-      const modalId = u.searchParams.get('modal_id');
+      const modalId = u.searchParams.get("modal_id");
       if (modalId && /^\d{15,22}$/.test(modalId)) return modalId;
       const pm = u.pathname.match(/\/video\/(\d{15,22})/);
       if (pm) return pm[1];
-    } catch {}
+    } catch {
+    }
     return lastFetchedItemId;
   }
 
+  // src/engine.js
   function formatDiggCount(n) {
-    if (n >= 10000) return `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+    if (n >= 1e4) return `${(n / 1e4).toFixed(1).replace(/\.0$/, "")}万`;
     return String(n);
   }
-
-  // ==================== 4. B 站同款 CSS animation 时间轴弹幕引擎 ====================
-  class BiliDanmakuEngine {
+  var BiliDanmakuEngine = class {
     constructor() {
       this.video = null;
       this.xgEl = null;
@@ -706,9 +387,9 @@
       this.boundPlayer = null;
       this.stage = null;
       this.itemId = null;
-      this.lanes = []; // Array<Array<{ startWall, totalDur, width, stageW, el }>>
-      this.renderedIds = new Set();
-      this.handledIds = new Set(); // 已判定过的弹幕（含满轨跳过的），防止之后在屏幕中间凭空蹦出来
+      this.lanes = [];
+      this.renderedIds = /* @__PURE__ */ new Set();
+      this.handledIds = /* @__PURE__ */ new Set();
       this.lastEmitTime = null;
       this.lastSeekAt = 0;
       this.lastRebuildTime = null;
@@ -718,7 +399,6 @@
       this.tickTimer = null;
       this.boundHandlers = null;
     }
-
     getPlayer() {
       if (this.player) return this.player;
       if (this.xgEl) {
@@ -732,70 +412,59 @@
       }
       return this.player;
     }
-
     getCurrentTime() {
       return getMediaTime(this.video, this.getPlayer());
     }
-
     getPlaybackRate() {
       return getMediaPlaybackRate(this.video, this.getPlayer());
     }
-
     isPaused() {
       return isMediaPaused(this.video, this.getPlayer());
     }
-
     unbindPlayerEvents() {
       const p = this.boundPlayer;
       const h = this.boundHandlers;
-      if (p && h && typeof p.off === 'function') {
+      if (p && h && typeof p.off === "function") {
         try {
-          p.off('play', h.onPlay);
-          p.off('playing', h.onPlay);
-          p.off('pause', h.onPause);
-          p.off('waiting', h.onPause);
-          p.off('seeking', h.onSeek);
-          p.off('seeked', h.onSeek);
-          p.off('ratechange', h.onRateChange);
-          p.off('changePlayRate', h.onRateChange);
-          p.off('timeupdate', h.onTimeUpdate);
-        } catch {}
+          p.off("play", h.onPlay);
+          p.off("playing", h.onPlay);
+          p.off("pause", h.onPause);
+          p.off("waiting", h.onPause);
+          p.off("seeking", h.onSeek);
+          p.off("seeked", h.onSeek);
+          p.off("ratechange", h.onRateChange);
+          p.off("changePlayRate", h.onRateChange);
+          p.off("timeupdate", h.onTimeUpdate);
+        } catch {
+        }
       }
       this.boundPlayer = null;
     }
-
     bindPlayerEvents(player) {
       if (!player || player === this.boundPlayer || !this.boundHandlers) return;
       this.unbindPlayerEvents();
-      if (typeof player.on !== 'function') return;
+      if (typeof player.on !== "function") return;
       const h = this.boundHandlers;
       try {
-        player.on('play', h.onPlay);
-        player.on('playing', h.onPlay);
-        player.on('pause', h.onPause);
-        player.on('waiting', h.onPause);
-        player.on('seeking', h.onSeek);
-        player.on('seeked', h.onSeek);
-        player.on('ratechange', h.onRateChange);
-        player.on('changePlayRate', h.onRateChange);
-        player.on('timeupdate', h.onTimeUpdate);
+        player.on("play", h.onPlay);
+        player.on("playing", h.onPlay);
+        player.on("pause", h.onPause);
+        player.on("waiting", h.onPause);
+        player.on("seeking", h.onSeek);
+        player.on("seeked", h.onSeek);
+        player.on("ratechange", h.onRateChange);
+        player.on("changePlayRate", h.onRateChange);
+        player.on("timeupdate", h.onTimeUpdate);
         this.boundPlayer = player;
-      } catch {}
+      } catch {
+      }
     }
-
     attach(video) {
       if (!video) return;
       const xgEl = getPlayerEl(video);
       const mountParent = findMountParent(video, xgEl);
       if (!mountParent) return;
-
-      // xgplayer 开启 reuse:true 时会复用同一个 <video> 搬进新容器，必须检查 stage 是否仍挂载在当前容器里！
-      if (
-        this.video === video &&
-        this.stage &&
-        document.contains(this.stage) &&
-        this.stage.parentElement === mountParent
-      ) {
+      if (this.video === video && this.stage && document.contains(this.stage) && this.stage.parentElement === mountParent) {
         this.xgEl = xgEl;
         const freshPlayer = findPlayerInstance(xgEl);
         if (freshPlayer && freshPlayer !== this.player) {
@@ -815,92 +484,70 @@
         this.syncVisibility();
         return;
       }
-
       this.detach();
-
       this.video = video;
       this.xgEl = xgEl;
       this.player = findPlayerInstance(xgEl);
       this.itemId = getAwemeIdForVideo(video);
       slurpFromPlayerDanmaku(xgEl, this.itemId);
       muteNativeDanmakuRenderer(xgEl);
-
-      const stage = document.createElement('div');
-      stage.className = 'dy-bili-dm-stage';
-      if (this.isPaused()) stage.classList.add('is-paused');
-      // 事件委托：点击弹幕文字或右侧点赞按钮时，直接调用抖音原版点赞逻辑并同步本地缓存
-      stage.addEventListener('click', (e) => this.handleStageClick(e));
-      stage.addEventListener('dblclick', (e) => {
-        if (e.target && e.target.closest && e.target.closest('[data-danmu-id]')) {
+      const stage = document.createElement("div");
+      stage.className = "dy-bili-dm-stage";
+      if (this.isPaused()) stage.classList.add("is-paused");
+      stage.addEventListener("click", (e) => this.handleStageClick(e));
+      stage.addEventListener("dblclick", (e) => {
+        if (e.target && e.target.closest && e.target.closest("[data-danmu-id]")) {
           e.stopPropagation();
         }
       });
       mountParent.appendChild(stage);
       this.stage = stage;
-
-      // 绑定原生 video 事件 + 抖音播放器实例事件（兼容 MediaStream 软解播放器不触发原生 seek/ratechange 的问题）
       const onPlay = () => {
         if (!this.stage) return;
-        this.stage.classList.remove('is-paused');
+        this.stage.classList.remove("is-paused");
         this.syncVisibility();
         this.startTick();
-        // 如果暂停期间刚到达了新数据，立刻补齐
         this.emitWindow(this.getCurrentTime());
       };
-
       const onPause = () => {
         this.pauseStage();
       };
-
       const onSeek = () => {
         if (!this.video) return;
         const ct = this.getCurrentTime();
         this.lastSeekAt = Date.now();
         if (this.itemId) slurpFromPlayerDanmaku(this.xgEl, this.itemId);
         this.syncVisibility();
-        // seeking 与 seeked 往往在同一时间点连续触发两次，若已排好则跳过第二次重复清屏重画
-        if (
-          this.stage &&
-          this.stage.children.length > 0 &&
-          Number.isFinite(this.lastRebuildTime) &&
-          Math.abs(ct - this.lastRebuildTime) < 0.08 &&
-          Date.now() - this.lastRebuildAt < 450
-        ) {
-          this.stage.classList.toggle('is-paused', this.isPaused());
+        if (this.stage && this.stage.children.length > 0 && Number.isFinite(this.lastRebuildTime) && Math.abs(ct - this.lastRebuildTime) < 0.08 && Date.now() - this.lastRebuildAt < 450) {
+          this.stage.classList.toggle("is-paused", this.isPaused());
           return;
         }
         this.rebuildAt(ct);
       };
-
       this.lastPlaybackRate = this.getPlaybackRate();
       const onRateChange = () => {
         if (!this.video) return;
         const nextRate = this.getPlaybackRate();
-        if (Math.abs(nextRate - this.lastPlaybackRate) < 0.001) return;
-        // 弹幕保持 1x 恒定可读速度，切倍速时无需清屏重画（避免闪屏），新弹幕会自动按新倍速调稀疏度
+        if (Math.abs(nextRate - this.lastPlaybackRate) < 1e-3) return;
         this.lastPlaybackRate = nextRate;
       };
-
       const onTimeUpdate = () => {
         if (!this.video || this.isPaused()) return;
         this.emitWindow(this.getCurrentTime());
       };
-
       this.boundHandlers = { onPlay, onPause, onSeek, onRateChange, onTimeUpdate };
-      video.addEventListener('play', onPlay);
-      video.addEventListener('playing', onPlay);
-      video.addEventListener('pause', onPause);
-      video.addEventListener('waiting', onPause);
-      video.addEventListener('seeking', onSeek);
-      video.addEventListener('seeked', onSeek);
-      video.addEventListener('ratechange', onRateChange);
-      video.addEventListener('timeupdate', onTimeUpdate);
+      video.addEventListener("play", onPlay);
+      video.addEventListener("playing", onPlay);
+      video.addEventListener("pause", onPause);
+      video.addEventListener("waiting", onPause);
+      video.addEventListener("seeking", onSeek);
+      video.addEventListener("seeked", onSeek);
+      video.addEventListener("ratechange", onRateChange);
+      video.addEventListener("timeupdate", onTimeUpdate);
       if (this.player) {
         this.bindPlayerEvents(this.player);
       }
-
-      // 监听尺寸变化（仅在宽高真实变动 >4px 时才重排，避免切标签/挂载初触发导致暂停后弹幕跳动）
-      if (typeof ResizeObserver !== 'undefined') {
+      if (typeof ResizeObserver !== "undefined") {
         let resizeDebounce = null;
         let lastStageW = stage.clientWidth;
         let lastStageH = stage.clientHeight;
@@ -919,12 +566,10 @@
         });
         this.resizeObserver.observe(stage);
       }
-
       this.syncVisibility();
       this.rebuildAt(this.getCurrentTime());
       if (!this.isPaused()) this.startTick();
     }
-
     detach() {
       this.stopTick();
       if (this.resizeObserver) {
@@ -934,14 +579,14 @@
       this.unbindPlayerEvents();
       if (this.video && this.boundHandlers) {
         const h = this.boundHandlers;
-        this.video.removeEventListener('play', h.onPlay);
-        this.video.removeEventListener('playing', h.onPlay);
-        this.video.removeEventListener('pause', h.onPause);
-        this.video.removeEventListener('waiting', h.onPause);
-        this.video.removeEventListener('seeking', h.onSeek);
-        this.video.removeEventListener('seeked', h.onSeek);
-        this.video.removeEventListener('ratechange', h.onRateChange);
-        this.video.removeEventListener('timeupdate', h.onTimeUpdate);
+        this.video.removeEventListener("play", h.onPlay);
+        this.video.removeEventListener("playing", h.onPlay);
+        this.video.removeEventListener("pause", h.onPause);
+        this.video.removeEventListener("waiting", h.onPause);
+        this.video.removeEventListener("seeking", h.onSeek);
+        this.video.removeEventListener("seeked", h.onSeek);
+        this.video.removeEventListener("ratechange", h.onRateChange);
+        this.video.removeEventListener("timeupdate", h.onTimeUpdate);
       }
       if (this.stage && this.stage.parentNode) {
         this.stage.parentNode.removeChild(this.stage);
@@ -959,7 +604,6 @@
       this.lastRebuildAt = 0;
       this.boundHandlers = null;
     }
-
     startTick() {
       if (this.tickTimer) return;
       this.tickTimer = setInterval(() => {
@@ -968,21 +612,19 @@
           return;
         }
         const curRate = this.getPlaybackRate();
-        if (Math.abs(curRate - this.lastPlaybackRate) >= 0.001) {
+        if (Math.abs(curRate - this.lastPlaybackRate) >= 1e-3) {
           this.lastPlaybackRate = curRate;
         }
         this.syncVisibility();
         this.emitWindow(this.getCurrentTime());
       }, 150);
     }
-
     stopTick() {
       if (this.tickTimer) {
         clearInterval(this.tickTimer);
         this.tickTimer = null;
       }
     }
-
     /**
      * 零回弹定格弹幕：
      * Chrome 暂停 CSS 动画时会把进度锁在旧的 BeginMainFrame 时间戳，若抖音暂停回调占住主线程 50~150ms，
@@ -992,121 +634,95 @@
     pauseStage() {
       if (!this.stage) return;
       this.stopTick();
-      if (this.stage.classList.contains('is-paused')) return;
-
+      if (this.stage.classList.contains("is-paused")) return;
       const running = [];
-      if (typeof this.stage.getAnimations === 'function') {
+      if (typeof this.stage.getAnimations === "function") {
         const anims = this.stage.getAnimations({ subtree: true });
         for (const anim of anims) {
-          if (anim.playState !== 'running' || typeof anim.startTime !== 'number') continue;
-          const dur =
-            anim.effect && typeof anim.effect.getComputedTiming === 'function'
-              ? Number(anim.effect.getComputedTiming().duration)
-              : Infinity;
+          if (anim.playState !== "running" || typeof anim.startTime !== "number") continue;
+          const dur = anim.effect && typeof anim.effect.getComputedTiming === "function" ? Number(anim.effect.getComputedTiming().duration) : Infinity;
           running.push({
             anim,
             startTime: anim.startTime,
             rate: anim.playbackRate || 1,
-            dur: Number.isFinite(dur) && dur > 1 ? dur : Infinity,
+            dur: Number.isFinite(dur) && dur > 1 ? dur : Infinity
           });
         }
       }
-
-      this.stage.classList.add('is-paused');
-
+      this.stage.classList.add("is-paused");
       const syncToWallClock = () => {
-        if (!this.stage || !this.stage.classList.contains('is-paused')) return;
+        if (!this.stage || !this.stage.classList.contains("is-paused")) return;
         const now = performance.now();
         for (const entry of running) {
           const { anim, startTime, rate, dur } = entry;
-          if (anim.playState !== 'paused' || typeof anim.currentTime !== 'number') continue;
+          if (anim.playState !== "paused" || typeof anim.currentTime !== "number") continue;
           const realCT = (now - startTime) * rate;
           const advance = realCT - anim.currentTime;
           if (advance > 4 && advance < 350) {
             try {
               anim.currentTime = Math.min(dur - 1, realCT);
-            } catch {}
+            } catch {
+            }
           }
         }
       };
-
       syncToWallClock();
       requestAnimationFrame(syncToWallClock);
     }
-
     syncVisibility() {
       if (!this.stage) return;
       const enabled = isDanmakuEnabled(this.xgEl, this.video);
-      this.stage.classList.toggle('is-hidden', !enabled);
+      this.stage.classList.toggle("is-hidden", !enabled);
       this.syncNativeStyle();
     }
-
     findNativeDanmuEl() {
-      const baseContainer =
-        (this.xgEl && this.xgEl.closest('.basePlayerContainer, .slider-video')) ||
-        (this.stage && this.stage.closest && this.stage.closest('.basePlayerContainer, .slider-video'));
+      const baseContainer = this.xgEl && this.xgEl.closest(".basePlayerContainer, .slider-video") || this.stage && this.stage.closest && this.stage.closest(".basePlayerContainer, .slider-video");
       const roots = [this.stage && this.stage.parentElement, this.xgEl, baseContainer].filter(Boolean);
       let fallback = null;
       for (const root of roots) {
-        const list = root.querySelectorAll('.danmu');
+        const list = root.querySelectorAll(".danmu");
         for (const el of list) {
           if (!fallback) fallback = el;
-          const styleAttr = el.getAttribute('style') || '';
-          const reactPropsKey = Object.keys(el).find((k) => k.startsWith('__reactProps'));
+          const styleAttr = el.getAttribute("style") || "";
+          const reactPropsKey = Object.keys(el).find((k) => k.startsWith("__reactProps"));
           const hasOnClick = Boolean(
-            reactPropsKey && el[reactPropsKey] && typeof el[reactPropsKey].onClick === 'function'
+            reactPropsKey && el[reactPropsKey] && typeof el[reactPropsKey].onClick === "function"
           );
-          if (hasOnClick || styleAttr.includes('--primary-')) {
+          if (hasOnClick || styleAttr.includes("--primary-")) {
             return el;
           }
         }
       }
       return fallback;
     }
-
     handleStageClick(e) {
       const target = e.target;
       if (!target || !target.closest) return;
-      const bulletBox = target.closest('[data-danmu-id]');
+      const bulletBox = target.closest("[data-danmu-id]");
       if (!bulletBox) return;
-
-      // 阻止冒泡到视频画面（防止点弹幕赞时误触发视频暂停/播放）
       e.stopPropagation();
       e.preventDefault();
-
-      // 仅响应点赞按钮或弹幕正文点击（与抖音原版一致；举报按钮已隐藏）
-      const hitLike = Boolean(target.closest('.likeIcon') || target.closest('.danMuText'));
+      const hitLike = Boolean(target.closest(".likeIcon") || target.closest(".danMuText"));
       if (!hitLike) return;
-
-      const danmuId = bulletBox.getAttribute('data-danmu-id');
-      const prevIsLike = bulletBox.getAttribute('data-is-like') === 'true';
-
-      // 调用抖音原生 .danmu 容器的 React onClick，走原版带签名的 /aweme/v1/web/danmaku/digg/ 接口
+      const danmuId = bulletBox.getAttribute("data-danmu-id");
+      const prevIsLike = bulletBox.getAttribute("data-is-like") === "true";
       const nativeDm = this.findNativeDanmuEl();
-      const reactPropsKey = nativeDm && Object.keys(nativeDm).find((k) => k.startsWith('__reactProps'));
+      const reactPropsKey = nativeDm && Object.keys(nativeDm).find((k) => k.startsWith("__reactProps"));
       const nativeOnClick = reactPropsKey && nativeDm[reactPropsKey] && nativeDm[reactPropsKey].onClick;
-      if (typeof nativeOnClick !== 'function') return;
-
+      if (typeof nativeOnClick !== "function") return;
       try {
         nativeOnClick({ currentTarget: this.stage, target });
       } catch {
         return;
       }
-
-      // 原版 onClick 会同步更新 data-is-like 和 data-digg-count（有 500ms 节流，若未变化则说明节流中或未登录弹窗）
-      const nextIsLike = bulletBox.getAttribute('data-is-like') === 'true';
+      const nextIsLike = bulletBox.getAttribute("data-is-like") === "true";
       if (nextIsLike === prevIsLike) return;
-
-      const nextDigg = Math.max(0, parseInt(bulletBox.getAttribute('data-digg-count') || '0', 10) || 0);
-      const formatted = nextDigg > 0 ? formatDiggCount(nextDigg) : '';
-
-      // 同步刷新弹幕内点赞数字文本（悬停栏 + 常驻高赞角标）
-      const likeCountSpan = bulletBox.querySelector('.likeIcon span');
-      if (likeCountSpan) likeCountSpan.textContent = formatted || '点赞';
-      const badgeCountSpan = bulletBox.querySelector('.p6MyT64a span');
+      const nextDigg = Math.max(0, parseInt(bulletBox.getAttribute("data-digg-count") || "0", 10) || 0);
+      const formatted = nextDigg > 0 ? formatDiggCount(nextDigg) : "";
+      const likeCountSpan = bulletBox.querySelector(".likeIcon span");
+      if (likeCountSpan) likeCountSpan.textContent = formatted || "点赞";
+      const badgeCountSpan = bulletBox.querySelector(".p6MyT64a span");
       if (badgeCountSpan) badgeCountSpan.textContent = formatted;
-
-      // 同步回写本地缓存池，快进快退后仍保留已赞状态与最新赞数
       if (this.itemId && danmuId) {
         const bucket = danmakuStore.get(String(this.itemId));
         const cached = bucket && bucket.byId.get(String(danmuId));
@@ -1117,20 +733,16 @@
         }
       }
     }
-
     // 把抖音原生 .danmu 上的所有 CSS 变量、字体和透明度同步到我们的舞台，实现 100% 原版视觉
     syncNativeStyle() {
       if (!this.stage) return;
       const nativeDm = this.findNativeDanmuEl();
       if (!nativeDm) return;
-
-      const styleAttr = nativeDm.getAttribute('style') || '';
-      // 复制所有 --primary-* 自定义属性
+      const styleAttr = nativeDm.getAttribute("style") || "";
       const varMatches = styleAttr.matchAll(/(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+)/g);
       for (const m of varMatches) {
         this.stage.style.setProperty(m[1], m[2].trim());
       }
-      // 同步字体与透明度（不复制 visibility / opacity:0 的隐藏样式）
       const inlineOpacity = nativeDm.style.opacity;
       if (inlineOpacity && Number(inlineOpacity) > 0) {
         this.stage.style.opacity = inlineOpacity;
@@ -1140,90 +752,76 @@
       const ff = getComputedStyle(nativeDm).fontFamily;
       if (ff) this.stage.style.fontFamily = ff;
     }
-
     buildBulletInner(item, baseDur, nativeFontSizePx) {
-      // 优先直接调用抖音原版 bulletCreateEl 钩子，100% 还原原版字体、表情、高赞图标与样式！
       const dm = findPlayerDanmaku(this.xgEl);
       const hook = dm && dm.globalHooks && dm.globalHooks.bulletCreateEl;
-      if (typeof hook === 'function') {
+      if (typeof hook === "function") {
         try {
           const res = hook({
             id: item.id,
             danmakuId: item.id,
             text: item.text,
-            start: item.offsetMs ?? Math.round(item.time * 1000),
-            duration: Math.round(baseDur * 1000),
-            user_id: item.userId || '',
+            start: item.offsetMs ?? Math.round(item.time * 1e3),
+            duration: Math.round(baseDur * 1e3),
+            user_id: item.userId || "",
             score: item.score || 0,
             _: {
-              offsetTime: item.offsetMs ?? Math.round(item.time * 1000),
+              offsetTime: item.offsetMs ?? Math.round(item.time * 1e3),
               diggCount: item.diggCount || 0,
               showDigg: Boolean(item.showDigg),
               isAnchor: Boolean(item.isAnchor),
-              isLike: Boolean(item.isLike),
-            },
+              isLike: Boolean(item.isLike)
+            }
           });
           const inner = res instanceof HTMLElement ? res : res && res.el;
           if (inner) {
-            // 同步抖音原生弹幕外层字号/行高
             inner.style.fontSize = `${nativeFontSizePx}px`;
             inner.style.height = `${nativeFontSizePx}px`;
             inner.style.lineHeight = `${nativeFontSizePx}px`;
-            inner.style.color = '#ffffff';
+            inner.style.color = "#ffffff";
             return inner;
           }
-        } catch {}
+        } catch {
+        }
       }
-
-      // 兜底：与抖音原版一致的字体 + 阴影 + 抖音内置点赞 SVG
-      const wrap = document.createElement('div');
-      wrap.className = 'dy-bili-dm-fallback';
+      const wrap = document.createElement("div");
+      wrap.className = "dy-bili-dm-fallback";
       wrap.style.fontSize = `${nativeFontSizePx}px`;
       wrap.style.lineHeight = `${nativeFontSizePx}px`;
-
-      const textSpan = document.createElement('span');
+      const textSpan = document.createElement("span");
       textSpan.textContent = item.text;
       wrap.appendChild(textSpan);
-
       if (item.showDigg && item.diggCount > 0) {
-        const likeSpan = document.createElement('span');
-        likeSpan.className = 'dy-bili-dm-like';
+        const likeSpan = document.createElement("span");
+        likeSpan.className = "dy-bili-dm-like";
         likeSpan.innerHTML = `<svg viewBox="0 0 24 24"><use href="#svg-high-digg-like"></use></svg><span>${formatDiggCount(item.diggCount)}</span>`;
         wrap.appendChild(likeSpan);
       }
       return wrap;
     }
-
     onNewData(itemId) {
       if (!this.video || !this.stage) return;
       if (!this.itemId) this.itemId = getAwemeIdForVideo(this.video);
       if (String(this.itemId) !== String(itemId)) return;
-      // 仅在暂停状态，或刚跳转到一个未缓存空白分段（舞台为空且 1.5s 内刚 seek）时才铺满当前画面；
-      // 正常播放期间拉到新分段时只允许从屏幕最右侧滑入，绝不在画面中间凭空蹦出旧弹幕
-      const allowBackfill =
-        this.isPaused() ||
-        (this.stage.children.length === 0 && Date.now() - this.lastSeekAt < 1500);
+      const allowBackfill = this.isPaused() || this.stage.children.length === 0 && Date.now() - this.lastSeekAt < 1500;
       this.emitWindow(this.getCurrentTime(), { backfill: allowBackfill });
     }
-
     clearStage() {
-      if (this.stage) this.stage.textContent = '';
+      if (this.stage) this.stage.textContent = "";
       this.lanes = [];
       this.renderedIds.clear();
       this.handledIds.clear();
       this.lastEmitTime = null;
     }
-
     rebuildAt(ct) {
       if (!this.stage || !this.video) return;
       this.clearStage();
       this.lastRebuildTime = ct;
       this.lastRebuildAt = Date.now();
       this.lastEmitTime = ct;
-      this.stage.classList.toggle('is-paused', this.isPaused());
+      this.stage.classList.toggle("is-paused", this.isPaused());
       this.emitWindow(ct, { backfill: true });
     }
-
     /**
      * 检查新弹幕放在某条轨道上是否会与该轨道里已有弹幕重叠或追尾
      * 对齐抖音原生 danmu.js addBulletV2：结合在屏弹幕真实 DOM 位置 + 悬停冻轨 + 速度追尾校验
@@ -1232,29 +830,16 @@
     willCollide(existing, cand, nowWall, stageW, gap = 40) {
       const exSpeed = (stageW + existing.width) / existing.totalDur;
       const mathExLeft = stageW - (nowWall - existing.startWall) * exSpeed;
-      // 结合真实 DOM 位置（防止单条悬停暂停、视频暂停或缓冲造成的时钟漂移），取更靠右的保守值
-      const exLeft = Number.isFinite(existing.actualLeft)
-        ? Math.max(mathExLeft, existing.actualLeft)
-        : mathExLeft;
+      const exLeft = Number.isFinite(existing.actualLeft) ? Math.max(mathExLeft, existing.actualLeft) : mathExLeft;
       const exRight = exLeft + existing.width;
-
       const cSpeed = (stageW + cand.width) / cand.totalDur;
       const cLeft = stageW - (nowWall - cand.startWall) * cSpeed;
       const cRight = cLeft + cand.width;
-
-      // 1. 当前时刻水平方向是否重叠（含安全间距 gap）
       if (exLeft < cRight + gap && cLeft < exRight + gap) {
         return true;
       }
-
-      // 2. 检查后面那条速度更快、会不会在前面那条完全离开屏幕前追尾
-      const front = exLeft <= cLeft
-        ? { left: exLeft, right: exRight, speed: exSpeed }
-        : { left: cLeft, right: cRight, speed: cSpeed };
-      const back = exLeft <= cLeft
-        ? { left: cLeft, right: cRight, speed: cSpeed }
-        : { left: exLeft, right: exRight, speed: exSpeed };
-
+      const front = exLeft <= cLeft ? { left: exLeft, right: exRight, speed: exSpeed } : { left: cLeft, right: cRight, speed: cSpeed };
+      const back = exLeft <= cLeft ? { left: cLeft, right: cRight, speed: cSpeed } : { left: exLeft, right: exRight, speed: exSpeed };
       if (back.speed > front.speed) {
         const frontRemainTime = Math.max(0, front.right) / front.speed;
         const backArriveLeftTime = (back.left - gap) / back.speed;
@@ -1264,9 +849,7 @@
       }
       return false;
     }
-
     allocateLane(cand, nowWall, stageW, maxLanes, gap = 40) {
-      // 清理已飞出屏幕或已卸载的旧记录
       for (let i = 0; i < maxLanes; i++) {
         if (!this.lanes[i]) this.lanes[i] = [];
         this.lanes[i] = this.lanes[i].filter((item) => {
@@ -1275,10 +858,8 @@
           return nowWall - item.startWall < item.totalDur;
         });
       }
-
       for (let i = 0; i < maxLanes; i++) {
         const lane = this.lanes[i];
-        // 对齐抖音原生 c.freeze：若该轨道有弹幕正被鼠标悬停定格，冻结该轨道防止后续弹幕撞上去
         if (lane.some((item) => item.isHovered && (!Number.isFinite(item.actualRight) || item.actualRight > 0))) {
           continue;
         }
@@ -1294,61 +875,42 @@
           return i;
         }
       }
-      return -1; // 所有轨道均满，跳过以免重叠糊成一团
+      return -1;
     }
-
     emitWindow(ct, options = {}) {
       if (!this.stage || !this.video || !this.itemId) return;
-      if (this.stage.classList.contains('is-hidden')) return;
-
+      if (this.stage.classList.contains("is-hidden")) return;
       const backfill = Boolean(options && options.backfill);
       const pbr = this.getPlaybackRate();
-
-      // 兼容短视频自动循环从结尾跳回 0s，以及 MediaStream 模式下未触发 seeking 的大跨度跳转
-      const forwardJumpThreshold = Math.max(3.0, 2.0 * pbr);
-      if (
-        !backfill &&
-        Number.isFinite(this.lastEmitTime) &&
-        (ct < this.lastEmitTime - 1.0 || ct > this.lastEmitTime + forwardJumpThreshold)
-      ) {
+      const forwardJumpThreshold = Math.max(3, 2 * pbr);
+      if (!backfill && Number.isFinite(this.lastEmitTime) && (ct < this.lastEmitTime - 1 || ct > this.lastEmitTime + forwardJumpThreshold)) {
         this.rebuildAt(ct);
         return;
       }
-
       const stageW = this.stage.clientWidth;
       const stageH = this.stage.clientHeight;
       if (stageW < 100 || stageH < 60) return;
-
       const all = getSortedBullets(this.itemId);
       if (!all.length) {
         this.lastEmitTime = ct;
         return;
       }
-
       this.syncNativeStyle();
       const cfg = readDanmakuConfig();
-      const nativePrimaryFs = parseFloat(this.stage.style.getPropertyValue('--primary-font-size'));
+      const nativePrimaryFs = parseFloat(this.stage.style.getPropertyValue("--primary-font-size"));
       const fallbackFontSize = Number.isFinite(nativePrimaryFs) && nativePrimaryFs > 10 ? nativePrimaryFs : cfg.fontSize;
       const layout = getNativeDanmakuLayout(this.xgEl, stageH, cfg, fallbackFontSize);
       const activeFontSize = layout.fontSize;
-      // 弹幕始终按抖音原版 1x 基准时长（较慢 18s / 适中 14.4s / 较快 10.8s）飘过，
-      // 不依赖原生 forceDuration，彻底避免倍速插件（如 Global Speed）切回 1x 后抖音未复位导致弹幕卡死在 2 倍速
       const baseDur = cfg.baseDuration1x;
-
       const laneHeight = layout.laneHeight;
       const topOffset = layout.topOffset;
       const maxLanes = layout.maxLanes;
-      const nowWall = performance.now() / 1000;
-
-      // 区分两种模式：
-      // - backfill=true（仅 seek/切换视频/缩放时）：按 1x 墙钟穿越时长对应的视频区间 [ct - baseDur * pbr, ct] 一次性铺好快照
-      // - backfill=false（正常播放期间）：只取刚刚到点的新弹幕，从屏幕最右边缘平滑滑入，绝不在画面中间凭空蹦出
+      const nowWall = performance.now() / 1e3;
       const prevT = Number.isFinite(this.lastEmitTime) ? this.lastEmitTime : ct;
       const maxStreamLookback = 0.8 * Math.max(1, pbr);
       const streamStart = Math.max(ct - maxStreamLookback, Math.min(prevT, ct) - 0.05);
       const windowStart = backfill ? ct - baseDur * pbr : streamStart;
       this.lastEmitTime = ct;
-
       const pending = [];
       for (let i = 0; i < all.length; i++) {
         const item = all[i];
@@ -1358,46 +920,27 @@
         pending.push(item);
       }
       if (!pending.length) return;
-
-      // 所有进入本轮判定的弹幕立刻标记为已处理（哪怕轨道满被跳过，也不会几秒后在画面中间突然复活）
       for (const item of pending) {
         this.handledIds.add(item.id);
       }
-
-      // 始终按「自己发的 > 点赞数高 > 抖音热度分 score 高 > 时间顺序」排位抢跑道
-      // （不改动任何弹幕的真实时间戳与水平位置，仅决定满轨时谁优先占坑），单批上限 45 条
-      const batch = pending
-        .slice()
-        .sort(
-          (a, b) =>
-            (Number(b.isSelf) - Number(a.isSelf)) ||
-            (b.diggCount - a.diggCount) ||
-            (b.score - a.score) ||
-            (a.time - b.time)
-        )
-        .slice(0, 45);
-
-      // 第 1 步（批量创建并一次性挂入 DOM，避免循环内反复重排）
+      const batch = pending.slice().sort(
+        (a, b) => Number(b.isSelf) - Number(a.isSelf) || b.diggCount - a.diggCount || b.score - a.score || a.time - b.time
+      ).slice(0, 45);
       const frag = document.createDocumentFragment();
       const nodes = [];
       for (const item of batch) {
-        const el = document.createElement('div');
-        el.className = item.isSelf ? 'dy-bili-dm-item is-self' : 'dy-bili-dm-item';
+        const el = document.createElement("div");
+        el.className = item.isSelf ? "dy-bili-dm-item is-self" : "dy-bili-dm-item";
         el.style.fontSize = `${activeFontSize}px`;
         el.style.height = `${activeFontSize}px`;
         el.style.lineHeight = `${activeFontSize}px`;
-        // 测量阶段先隐藏并停动画
-        el.style.visibility = 'hidden';
-        el.style.animation = 'none';
-
+        el.style.visibility = "hidden";
+        el.style.animation = "none";
         el.appendChild(this.buildBulletInner(item, baseDur, activeFontSize));
-
         frag.appendChild(el);
         nodes.push({ item, el });
       }
       this.stage.appendChild(frag);
-
-      // 第 2 步（一次性批量读取宽度 + 各轨道在屏弹幕真实位置：只触发 1 次布局计算！）
       for (const entry of nodes) {
         entry.width = entry.el.offsetWidth || 120;
       }
@@ -1411,7 +954,7 @@
             const r = ex.el.getBoundingClientRect();
             ex.actualLeft = r.left - stageRect.left;
             ex.actualRight = r.right - stageRect.left;
-            ex.isHovered = ex.el.matches(':hover');
+            ex.isHovered = ex.el.matches(":hover");
           } else {
             ex.actualLeft = null;
             ex.actualRight = null;
@@ -1419,70 +962,200 @@
           }
         }
       }
-
-      // 第 3 步（一次性批量算坐标 + 分配轨道 + 写入 CSS 变量启动动画）
       for (const entry of nodes) {
         const { item, el, width } = entry;
-        // 正常播放模式统一从屏幕最右边缘外侧（elapsedWall=0, startX=stageW）平滑滑入；
-        // 铺屏模式按墙钟已过时长 (ct - item.time) / pbr 算半路坐标，且无论视频几倍速，弹幕均按 1x 原速飘过
         const elapsedWall = backfill ? Math.max(0, (ct - item.time) / pbr) : 0;
         const totalDur = baseDur;
         if (elapsedWall >= totalDur) {
           el.remove();
           continue;
         }
-
         const cand = { startWall: nowWall - elapsedWall, totalDur, width, stageW, el };
         const laneIdx = this.allocateLane(cand, nowWall, stageW, maxLanes);
         if (laneIdx === -1) {
           el.remove();
           continue;
         }
-
         const progress = Math.max(0, elapsedWall / totalDur);
         const startX = stageW - progress * (stageW + width);
         const remainDist = startX + width;
         const remainDur = Math.max(0.05, totalDur - elapsedWall);
-
         el.style.top = `${topOffset + laneIdx * laneHeight}px`;
-        el.style.setProperty('--x', `${startX.toFixed(1)}px`);
-        el.style.setProperty('--tx', `${(-remainDist).toFixed(1)}px`);
-        el.style.setProperty('--dur', `${remainDur.toFixed(3)}s`);
-        el.style.animation = '';
-        el.style.visibility = 'visible';
-
+        el.style.setProperty("--x", `${startX.toFixed(1)}px`);
+        el.style.setProperty("--tx", `${(-remainDist).toFixed(1)}px`);
+        el.style.setProperty("--dur", `${remainDur.toFixed(3)}s`);
+        el.style.animation = "";
+        el.style.visibility = "visible";
         this.renderedIds.add(item.id);
-
-        el.addEventListener('animationend', () => {
+        el.addEventListener("animationend", () => {
           el.remove();
           this.renderedIds.delete(item.id);
         }, { once: true });
       }
     }
+  };
+  var engine = new BiliDanmakuEngine();
+
+  // src/network.js
+  function extractItemIdFromUrl(url) {
+    try {
+      const u = new URL(url, location.origin);
+      return u.searchParams.get("item_id") || u.searchParams.get("group_id") || null;
+    } catch {
+      return null;
+    }
+  }
+  function handleDanmakuResponseText(url, text) {
+    if (!text || text[0] !== "{") return;
+    try {
+      const json = JSON.parse(text);
+      const list = json && (json.danmaku_list || json.data?.danmaku_list);
+      if (!Array.isArray(list) || list.length === 0) return;
+      const itemId = extractItemIdFromUrl(url) || list[0] && (list[0].item_id || list[0].itemId);
+      if (itemId) {
+        ingestDanmakuList(itemId, list);
+      }
+    } catch {
+    }
+  }
+  function isDanmakuGetUrl(url) {
+    return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/(get_v2|list)\b/.test(url);
+  }
+  function isDanmakuPostUrl(url) {
+    return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)\b/.test(url);
+  }
+  function isDanmakuConfGetUrl(url) {
+    return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/conf\/get\b/.test(url);
+  }
+  function installNetworkHooks() {
+    const origXhrOpen = XMLHttpRequest.prototype.open;
+    const origXhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+      this.__dyDmUrl = typeof url === "string" ? url : String(url || "");
+      return origXhrOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function(body) {
+      const url = this.__dyDmUrl;
+      if (url && isDanmakuGetUrl(url)) {
+        this.addEventListener("load", function() {
+          if (this.status === 200 && typeof this.responseText === "string") {
+            handleDanmakuResponseText(url, this.responseText);
+          }
+        });
+      } else if (url && isDanmakuConfGetUrl(url)) {
+        this.addEventListener("load", function() {
+          if (this.status === 200 && typeof this.responseText === "string") {
+            handleDanmakuConfResponseText(this.responseText);
+          }
+        });
+      } else if (url && isDanmakuPostUrl(url)) {
+        this.addEventListener("load", function() {
+          try {
+            if (this.status !== 200) return;
+            const params = new URLSearchParams(typeof body === "string" ? body : "");
+            const text = params.get("text");
+            const itemId = params.get("item_id") || extractItemIdFromUrl(url);
+            const offsetTime = Number(params.get("offset_time") || 0);
+            if (text && itemId) {
+              ingestDanmakuList(itemId, [{
+                danmaku_id: `self_${Date.now()}`,
+                item_id: itemId,
+                text,
+                offset_time: offsetTime,
+                digg_count: 0,
+                show_digg: false,
+                score: 999999,
+                _isSelf: true
+              }]);
+            }
+          } catch {
+          }
+        });
+      }
+      return origXhrSend.call(this, body);
+    };
+    const origFetch = window.fetch;
+    if (typeof origFetch === "function") {
+      window.fetch = function(input, init) {
+        const url = typeof input === "string" ? input : input && input.url || "";
+        const promise = origFetch.apply(this, arguments);
+        if (url && isDanmakuGetUrl(url)) {
+          promise.then((res) => {
+            if (res && res.ok) {
+              res.clone().text().then((txt) => handleDanmakuResponseText(url, txt)).catch(() => {
+              });
+            }
+          }).catch(() => {
+          });
+        } else if (url && isDanmakuConfGetUrl(url)) {
+          promise.then((res) => {
+            if (res && res.ok) {
+              res.clone().text().then((txt) => handleDanmakuConfResponseText(txt)).catch(() => {
+              });
+            }
+          }).catch(() => {
+          });
+        }
+        return promise;
+      };
+    }
   }
 
-  const engine = new BiliDanmakuEngine();
-  window.__DY_BILI_DM__ = { engine, store: danmakuStore };
+  // src/quality.js
+  var MANUAL_SWITCH_KEY = "MANUAL_SWITCH";
+  var DEFAULT_4K_PREF = {
+    done: 1,
+    gearClarity: "20",
+    gearName: "超清 4K",
+    gearType: -2,
+    qualityType: 1
+  };
+  function initDefault4KClarity() {
+    try {
+      const ss = window.sessionStorage;
+      if (!ss) return;
+      if (!Storage.prototype.__dyBiliManualSwitchGuard) {
+        Storage.prototype.__dyBiliManualSwitchGuard = true;
+        const origRemoveItem = Storage.prototype.removeItem;
+        Storage.prototype.removeItem = function(key) {
+          if (key === MANUAL_SWITCH_KEY && this === ss) {
+            return;
+          }
+          return origRemoveItem.apply(this, arguments);
+        };
+      }
+      let existing = {};
+      try {
+        const raw = ss.getItem(MANUAL_SWITCH_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            existing = parsed;
+          }
+        }
+      } catch {
+      }
+      ss.setItem(MANUAL_SWITCH_KEY, JSON.stringify(Object.assign(existing, DEFAULT_4K_PREF)));
+    } catch {
+    }
+  }
 
-  // ==================== 5. 自动追踪当前可见视频（兼容刷推荐流 / 搜索页 / 弹窗详情页） ====================
+  // src/tracker.js
   function isOpaqueColor(bg) {
-    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return false;
+    if (!bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)") return false;
     const m = bg.match(/rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*([\d.]+))?\s*\)/);
     if (!m) return false;
-    const alpha = m[1] === undefined ? 1 : parseFloat(m[1]);
+    const alpha = m[1] === void 0 ? 1 : parseFloat(m[1]);
     return alpha >= 0.3;
   }
-
   function getVideoVisibleBox(v) {
-    // 优先测量播放器容器（而非 <video> 本身），防止搜索页卡片 video 被 CSS transform 放大超出 overflow:hidden 产生虚高面积
-    const playerBox = v.closest('.xgplayer, .douyin-player, .basePlayerContainer') || v.parentElement || v;
+    const playerBox = v.closest(".xgplayer, .douyin-player, .basePlayerContainer") || v.parentElement || v;
     const vr = v.getBoundingClientRect();
     if (vr.width < 100 || vr.height < 100) return null;
     const pr = playerBox.getBoundingClientRect();
     const rect = pr.width >= 100 && pr.height >= 100 ? pr : vr;
     return { playerBox, rect };
   }
-
   function isVideoOccluded(v, playerBox, rect) {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -1491,56 +1164,39 @@
     const y1 = Math.max(rect.top, 0);
     const y2 = Math.min(rect.bottom, vh);
     if (x2 <= x1 || y2 <= y1) return true;
-
     const cx = Math.min(Math.max(Math.round((x1 + x2) / 2), 0), vw - 1);
     const cy = Math.min(Math.max(Math.round((y1 + y2) / 2), 0), vh - 1);
     const stack = document.elementsFromPoint(cx, cy);
     const hitIdx = stack.findIndex((el) => el === v || el === playerBox);
     if (hitIdx === -1) return true;
-
-    // 同一视频卡片/播放器自身内部的控制栏、播放图标、标题层不算遮挡
-    const cardRoot =
-      v.closest('#sliderVideo, .sliderVideo, .playerContainer, .basePlayerContainer, .xgplayer, .douyin-player') ||
-      playerBox;
-
+    const cardRoot = v.closest("#sliderVideo, .sliderVideo, .playerContainer, .basePlayerContainer, .xgplayer, .douyin-player") || playerBox;
     for (let i = 0; i < hitIdx; i++) {
       const el = stack[i];
       if (cardRoot.contains(el) || el.contains(cardRoot)) continue;
-      // 被另一条视频、其它播放器、全屏弹窗容器或不透明遮罩层盖住 → 判定为被遮挡的后台视频
-      if (
-        el.tagName === 'VIDEO' ||
-        (el.matches &&
-          el.matches(
-            '.xgplayer, .douyin-player, .basePlayerContainer, .modal-video-container, [data-e2e*="modal"], #slidelist'
-          )) ||
-        isOpaqueColor(getComputedStyle(el).backgroundColor)
-      ) {
+      if (el.tagName === "VIDEO" || el.matches && el.matches(
+        '.xgplayer, .douyin-player, .basePlayerContainer, .modal-video-container, [data-e2e*="modal"], #slidelist'
+      ) || isOpaqueColor(getComputedStyle(el).backgroundColor)) {
         return true;
       }
     }
     return false;
   }
-
   function getActiveVideo() {
-    const videos = Array.from(document.querySelectorAll('video'));
+    const videos = Array.from(document.querySelectorAll("video"));
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     let best = null;
     let bestScore = -1;
-
     for (const v of videos) {
       if (v.readyState === 0 && !v.currentSrc && !v.src) continue;
       const box = getVideoVisibleBox(v);
       if (!box) continue;
       const { playerBox, rect } = box;
-
       const xOverlap = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
       const yOverlap = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
       const area = xOverlap * yOverlap;
       if (area <= 0) continue;
-
       if (isVideoOccluded(v, playerBox, rect)) continue;
-
       const inModal = Boolean(v.closest('.modal-video-container, [data-e2e="modal-video-container"]'));
       const isFeedActive = Boolean(v.closest('[data-e2e="feed-active-video"]'));
       const score = (inModal ? 1e9 : 0) + (isFeedActive ? 1e8 : 0) + area + (v.paused ? 0 : 1);
@@ -1551,38 +1207,25 @@
     }
     return best;
   }
-
   function pauseOccludedBackgroundVideos(activeVideo) {
     if (!activeVideo) return;
     const activeModal = activeVideo.closest('.modal-video-container, [data-e2e="modal-video-container"]');
     if (!activeModal) return;
-
-    const videos = document.querySelectorAll('video');
+    const videos = document.querySelectorAll("video");
     for (const other of videos) {
       if (other === activeVideo || other.paused) continue;
-      // 仅暂停弹窗外部（如底层搜索列表/精选瀑布流）被盖住的后台视频；
-      // 绝不暂停同一个弹窗滑动列表内的上/下一个视频，避免下滑切视频过渡期误杀新视频！
       if (activeModal.contains(other)) continue;
       const box = getVideoVisibleBox(other);
       if (!box) continue;
       if (isVideoOccluded(other, box.playerBox, box.rect)) {
         try {
           other.pause();
-        } catch {}
+        } catch {
+        }
       }
     }
   }
-
-  function readDanmakuCfgSnapshot() {
-    try {
-      return `${localStorage.getItem('player_danmaku') || ''}|${localStorage.getItem('danmakuConfig') || ''}`;
-    } catch {
-      return '';
-    }
-  }
-
-  let lastDanmakuCfgRaw = readDanmakuCfgSnapshot();
-
+  var lastDanmakuCfgRaw = readDanmakuCfgSnapshot();
   function syncActiveVideo() {
     const v = getActiveVideo();
     if (v) {
@@ -1597,71 +1240,196 @@
       engine.detach();
     }
   }
+  function startTracking() {
+    setInterval(syncActiveVideo, 350);
+  }
 
-  // 轻量轮询同步当前播放视频 & 实时感知弹幕开关/设置变化
-  setInterval(syncActiveVideo, 350);
-
-  // ==================== 6. 内置空格秒停秒播（若已装旧脚本则不重复绑定） ====================
+  // src/space.js
   function isTypingTarget(target) {
     if (!target || target.nodeType !== 1) return false;
     const tag = target.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
     if (target.isContentEditable) return true;
     if (target.closest && target.closest('[contenteditable="true"], [role="textbox"]')) return true;
     return false;
   }
-
-  if (!window.__DY_SPACE_FAST_INSTALLED__) {
-    window.__DY_SPACE_FAST_INSTALLED__ = true;
-    let handledSpaceDown = false;
-
-    window.addEventListener(
-      'keydown',
-      (e) => {
-        if (e.code !== 'Space' && e.key !== ' ') return;
-        if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
-        if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
-
-        const v = getActiveVideo();
-        if (!v) return;
-
-        e.preventDefault();
-        e.stopImmediatePropagation();
-
-        if (e.repeat) return;
-        handledSpaceDown = true;
-        pauseOccludedBackgroundVideos(v);
-
-        const player = v.srcObject ? findPlayerInstance(getPlayerEl(v)) : null;
-        if (isMediaPaused(v, player)) {
-          if (player && typeof player.play === 'function') {
-            Promise.resolve(player.play()).catch(() => {});
+  function installSpaceHotkey() {
+    if (!window.__DY_SPACE_FAST_INSTALLED__) {
+      window.__DY_SPACE_FAST_INSTALLED__ = true;
+      let handledSpaceDown = false;
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.code !== "Space" && e.key !== " ") return;
+          if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
+          if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+          const v = getActiveVideo();
+          if (!v) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (e.repeat) return;
+          handledSpaceDown = true;
+          pauseOccludedBackgroundVideos(v);
+          const player = v.srcObject ? findPlayerInstance(getPlayerEl(v)) : null;
+          if (isMediaPaused(v, player)) {
+            if (player && typeof player.play === "function") {
+              Promise.resolve(player.play()).catch(() => {
+              });
+            } else {
+              v.play().catch(() => {
+              });
+            }
           } else {
-            v.play().catch(() => {});
+            if (engine.video === v) engine.pauseStage();
+            if (player && typeof player.pause === "function") {
+              player.pause();
+            } else {
+              v.pause();
+            }
           }
-        } else {
-          // 抢在抖音自身 pause 回调阻塞主线程前立刻定格弹幕舞台
-          if (engine.video === v) engine.pauseStage();
-          if (player && typeof player.pause === 'function') {
-            player.pause();
-          } else {
-            v.pause();
-          }
-        }
-      },
-      true
-    );
-
-    window.addEventListener(
-      'keyup',
-      (e) => {
-        if (!handledSpaceDown) return;
-        if (e.code !== 'Space' && e.key !== ' ') return;
-        handledSpaceDown = false;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-      },
-      true
-    );
+        },
+        true
+      );
+      window.addEventListener(
+        "keyup",
+        (e) => {
+          if (!handledSpaceDown) return;
+          if (e.code !== "Space" && e.key !== " ") return;
+          handledSpaceDown = false;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        },
+        true
+      );
+    }
   }
+
+  // src/style.js
+  function injectStyle() {
+    if (document.getElementById("dy-bili-dm-style")) return;
+    const style = document.createElement("style");
+    style.id = "dy-bili-dm-style";
+    style.textContent = `
+    /* 视觉隐藏抖音原生弹幕层，同时保留其 DOM 让抖音自带的分段拉取逻辑照常工作 */
+    .xgplayer .danmu,
+    .xgplayer ~ .danmu,
+    .xgplayer xg-danmu,
+    .douyin-player .danmu,
+    .douyin-player ~ .danmu,
+    .basePlayerContainer > .danmu,
+    .slider-video > .danmu {
+      visibility: hidden !important;
+      opacity: 0 !important;
+      pointer-events: none !important;
+      contain: strict !important;
+    }
+
+    @keyframes dy-bili-roll {
+      0% {
+        transform: translate3d(0, 0, 0);
+      }
+      100% {
+        transform: translate3d(var(--tx), 0, 0);
+      }
+    }
+
+    .dy-bili-dm-stage {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 52px;
+      overflow: hidden;
+      pointer-events: none;
+      user-select: none;
+      contain: layout style paint;
+      z-index: 5;
+    }
+
+    .dy-bili-dm-stage.is-hidden {
+      display: none !important;
+    }
+
+    .dy-bili-dm-stage.is-paused .dy-bili-dm-item {
+      animation-play-state: paused !important;
+    }
+
+    .dy-bili-dm-item {
+      position: absolute;
+      top: 0;
+      left: var(--x, 100%);
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      pointer-events: auto;
+      cursor: pointer;
+      font-family: "PingFang SC", "PingFangSC-Regular", "Microsoft YaHei", sans-serif;
+      font-weight: 400;
+      color: #ffffff;
+      text-shadow: var(--primary-text-shadow, 1px 0 1px #000000, 0 1px 1px #000000, 0 -1px 1px #000000, -1px 0 1px #000000);
+      will-change: transform;
+      animation: dy-bili-roll var(--dur, 8s) linear forwards;
+    }
+
+    /* 鼠标划到单条弹幕上：仅该条瞬间暂停（0重排）并浮出原版半透明底 */
+    .dy-bili-dm-item:hover {
+      animation-play-state: paused !important;
+      z-index: 20;
+    }
+
+    .dy-bili-dm-item:hover [data-danmu-id] {
+      background: var(--primary-hover-color, rgba(0, 0, 0, 0.7));
+      border-radius: 999px;
+    }
+
+    /* 暂不开放举报按钮，仅保留原版最右侧点赞按钮 */
+    .dy-bili-dm-stage .reportIcon {
+      display: none !important;
+    }
+
+    .dy-bili-dm-fallback {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .dy-bili-dm-like {
+      display: inline-flex;
+      align-items: center;
+      margin-left: 12px;
+      gap: 2px;
+      color: #ffffff;
+      font-weight: 400;
+    }
+
+    .dy-bili-dm-like svg {
+      width: 1em;
+      height: 1em;
+      flex-shrink: 0;
+    }
+
+    .dy-bili-dm-item.is-self {
+      border: 1px solid rgba(255, 255, 255, 0.85);
+      border-radius: 999px;
+      padding: 1px 10px;
+    }
+  `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+  function installStyle() {
+    if (document.head) {
+      injectStyle();
+    } else {
+      document.addEventListener("DOMContentLoaded", injectStyle, { once: true });
+    }
+  }
+
+  // src/main.js
+  initDefault4KClarity();
+  installStyle();
+  setNewDataListener((itemId) => engine.onNewData(itemId));
+  installNetworkHooks();
+  installSpeedPanelListener();
+  window.__DY_BILI_DM__ = { engine, store: danmakuStore };
+  startTracking();
+  installSpaceHotkey();
 })();
