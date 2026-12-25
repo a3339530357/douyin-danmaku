@@ -16,6 +16,6 @@ setNewDataListener((itemId) => engine.onNewData(itemId));
 setBulletRemovedListener((itemId, id) => engine.onBulletRemoved(itemId, id));
 installNetworkHooks();
 installSpeedPanelListener();
-window.__DY_BILI_DM__ = { engine, store: danmakuStore };
+window.__DY_DM__ = { engine, store: danmakuStore };
 startTracking();
 installSpaceHotkey();

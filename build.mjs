@@ -1,4 +1,4 @@
-// 把 src/ 下的多个文件合并成一个可直接粘贴到油猴的 douyin-bili-danmaku.user.js
+// 把 src/ 下的多个文件合并成一个可直接粘贴到油猴的 douyin-danmaku.user.js
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'esbuild';
@@ -25,7 +25,7 @@ const code = result.outputFiles[0].text;
 if (!code.startsWith(IIFE_HEAD)) throw new Error('esbuild 输出格式有变化，请检查 build.mjs');
 
 writeFileSync(
-  join(root, 'douyin-bili-danmaku.user.js'),
+  join(root, 'douyin-danmaku.user.js'),
   `${meta}
 
 // 本文件由 build.mjs 自动生成。请修改 src/ 后运行 node build.mjs，不要直接改这里。
@@ -34,4 +34,4 @@ ${code.slice(IIFE_HEAD.length)}`
 );
 
 const version = meta.match(/^\/\/ @version\s+(\S+)/m)?.[1];
-console.log(`已生成 douyin-bili-danmaku.user.js（v${version}）`);
+console.log(`已生成 douyin-danmaku.user.js（v${version}）`);

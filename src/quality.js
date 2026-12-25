@@ -20,8 +20,8 @@ export function initDefault4KClarity() {
     const ss = window.sessionStorage;
     if (!ss) return;
 
-    if (!Storage.prototype.__dyBiliManualSwitchGuard) {
-      Storage.prototype.__dyBiliManualSwitchGuard = true;
+    if (!Storage.prototype.__dyDmManualSwitchGuard) {
+      Storage.prototype.__dyDmManualSwitchGuard = true;
       const origRemoveItem = Storage.prototype.removeItem;
       Storage.prototype.removeItem = function (key) {
         if (key === MANUAL_SWITCH_KEY && this === ss) {

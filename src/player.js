@@ -154,8 +154,8 @@ export function muteNativeDanmakuRenderer(playerEl) {
   const main = dm && dm.main;
   if (!main) return;
 
-  if (!main.__dyBiliMuted) {
-    main.__dyBiliMuted = true;
+  if (!main.__dyDmMuted) {
+    main.__dyDmMuted = true;
     try {
       if (typeof main._cancelTick === 'function') main._cancelTick();
     } catch {}

@@ -1,18 +1,20 @@
 <p align="center">
-  <img src="./icon.png" alt="抖音弹幕 B 站化" width="96" height="96" />
+  <img src="./icon.png" alt="抖音网页版增强" width="96" height="96" />
 </p>
 
-# 抖音弹幕 B 站化 (Douyin Bilibili-Style Danmaku)
+# 抖音网页版增强 (Douyin Web Enhancer)
 
-一个 Tampermonkey（油猴）用户脚本，用 **B 站同款 CSS `animation` + 时间轴定位引擎** 接管抖音网页版（`www.douyin.com`）弹幕渲染，同时 100% 保留抖音原版弹幕样式、表情、点赞数和滚动速度。
+一个 Tampermonkey（油猴）用户脚本，优化抖音网页版（`www.douyin.com`）的弹幕与播放体验：用 **CSS `animation` + 时间轴定位引擎** 接管弹幕渲染，快进快退瞬间就位、暂停零重排，同时保留抖音原版弹幕样式、表情和点赞数；并附带空格秒停秒播、默认超清 4K 和掉帧修复。
 
 ## 一键安装
 
 前提：浏览器已安装 [Tampermonkey](https://www.tampermonkey.net/) 或 [Violentmonkey](https://violentmonkey.github.io/)。
 
-👉 **[点此一键安装脚本](https://raw.githubusercontent.com/a3339530357/douyin-bili-danmaku/main/douyin-bili-danmaku.user.js)**
+👉 **[点此一键安装脚本](https://raw.githubusercontent.com/a3339530357/douyin-danmaku/main/douyin-danmaku.user.js)**
 
 > 若你之前安装过轻量化版本 [douyin-instant-play-pause](https://github.com/a3339530357/douyin-instant-play-pause)，建议先关闭旧脚本，因为本脚本已内置相同的空格秒停秒播功能。
+
+> **从 v0.5.9 及更早版本升级**：脚本改名后，油猴会把它当成新脚本。安装后请**删除旧脚本**，否则两个脚本会同时显示弹幕。
 
 ## 效果对比
 
@@ -21,12 +23,15 @@
 | **按空格暂停 / 播放** | 等待 ~300 ms + 弹幕强制重排，总延迟 ~1 秒 | 仅切换 `animation-play-state: paused`，**零重排秒停秒播** |
 | **快进 / 快退进度条** | 直接 `clear()` + `stop()` 清空屏幕，再从最右侧重新慢慢飘出 | 持久化缓存弹幕，按时间轴倒推算好半路坐标，**目标时刻弹幕直接就位在画面中间** |
 | **暂停状态下拖进度条** | 画面一片空白 | 照样计算半路坐标并定格在画面中间 |
-| **外观与速度** | 抖音原版样式 / 表情 / 点赞图标 / 速度 | **100% 复用抖音原版** `bulletCreateEl` 渲染与原生 `duration`/`playRate` 速度公式 |
+| **弹幕外观** | 抖音原版样式 / 表情 / 点赞图标 | 直接复用抖音原版 `bulletCreateEl` 渲染，外观一致 |
+| **弹幕速度** | 随视频倍速加快 | 沿用抖音 1x 时长（较慢 18s / 适中 14.4s / 较快 10.8s），倍速播放时仍保持可读原速 |
+| **鼠标碰到搜索框后** | 下滑、开关评论区持续掉帧，直到刷新 | 自动移除拖慢页面的搜索页样式规则，保持流畅 |
+| **默认画质** | 智能 | 优先超清 4K，手动选过则保留你的选择 |
 
 ## 实现原理
 
 1. **双源持久缓存**：同时监听 `/aweme/v1/web/danmaku/get_v2/` 网络请求并同步 `player.danmaku.main.data` 内存数据，按视频 `item_id` 持久缓存，拖动进度条绝不清空。
-2. **B 站同款时间轴渲染**：
+2. **时间轴渲染**：
    - 使用 CSS `@keyframes` 配合 `animation-play-state: paused` 实现零重排暂停/恢复；
    - 任意时间点 `T` 均回溯 `[T - duration, T]` 窗口，按已过时间直接计算弹幕当前 `--x`、剩余位移 `--tx` 和剩余时长 `--dur`；
    - 结合时间轴防重叠轨道分配与批量 `DocumentFragment` + 单次 `offsetWidth` 测量，避免布局抖动（Layout Thrashing）。
@@ -39,11 +44,11 @@
 
 ## 开发
 
-源码在 `src/`，用 [esbuild](https://esbuild.github.io/) 合并成根目录的 `douyin-bili-danmaku.user.js`。**请只改 `src/`**，成品文件由打包生成，直接改会被覆盖。
+源码在 `src/`，用 [esbuild](https://esbuild.github.io/) 合并成根目录的 `douyin-danmaku.user.js`。**请只改 `src/`**，成品文件由打包生成，直接改会被覆盖。
 
 ```bash
 npm install          # 首次使用，安装 esbuild
-node build.mjs       # 合并生成 douyin-bili-danmaku.user.js
+node build.mjs       # 合并生成 douyin-danmaku.user.js
 ```
 
 | 文件 | 作用 |
@@ -63,6 +68,7 @@ node build.mjs       # 合并生成 douyin-bili-danmaku.user.js
 
 ## 更新日志
 
+- **v0.6.0**：项目更名为「抖音网页版增强」，仓库与脚本文件改为 `douyin-danmaku`，更换图标，并统一源码中的类名与变量名；功能无变化。升级后需手动删除旧脚本。
 - **v0.5.9**：修复三个问题——自己发的弹幕在服务器返回正式弹幕后重复显示，且发送被拒时仍留在屏幕上；手动选择的画质刷新页面后被重置为 4K（现在同一标签页内会保留，新开标签页仍默认 4K）；取消弹幕点赞后赞数跳回旧值。
 - **v0.5.8**：修复鼠标移到顶部搜索框后，下滑视频与开关评论区持续掉帧的问题——抖音此时会预加载搜索页样式表，其中的 `:has(> :nth-child(n))` 规则会让任意元素插入都触发整页样式重算；脚本在非搜索页摘掉这类规则，进入搜索页时自动放回。
 - **v0.5.7**：修复搭配 Global Speed 等倍速插件在抖音新版 `.douyin-player` 上从 2 倍速切回 1 倍速后弹幕仍卡在 2 倍速的问题——不再依赖会被抖音倍速污染/卡死的原生 `forceDuration`，改为直接按抖音原版 1x 基准时长表（较慢 18s / 适中 14.4s / 较快 10.8s）结合服务端配置与面板档位精准驱动。
@@ -73,7 +79,7 @@ node build.mjs       # 合并生成 douyin-bili-danmaku.user.js
 - **v0.5.2**：修复 `/video/<id>` 独立视频详情页黑屏问题——不再篡改外层空包装 `<div>` 的 `position: relative`（避免内部 `position: absolute; height: 100%` 的 `.xgplayer` 高度塌陷为 0），改为自动选取已有定位上下文的容器挂载。
 - **v0.5.1**：修复按暂停时弹幕轻微回弹（向后退一小截）的 Chrome GPU 合成线程时间差问题——暂停前捕获运行中动画 `startTime` 并在提交帧前对齐真实时钟，同时避免无实际尺寸变化的 `ResizeObserver` / `ratechange` 误触发重排。
 - **v0.5.0**：精准静音抖音原生 `danmu.js` 的 250ms 轮询定时器与 DOM 渲染循环，隐藏层彻底归零（0 隐形节点、0 后台重排），同时完整保留原生 32 秒分段拉取、样式钩子与点赞通道。
-- **v0.4.7 ~ v0.4.8**：新增 B 站小电视 × 抖音音符融合定制油猴图标（64×64 透明圆角 PNG 内联 Data URI，离线/手动粘贴也能秒显）。
+- **v0.4.7 ~ v0.4.8**：新增定制油猴图标（64×64 透明圆角 PNG 内联 Data URI，离线/手动粘贴也能秒显）。
 - **v0.4.6**：满轨抢跑道始终按「自己发的 > 点赞数 > 抖音热度分 `score` > 时间」优先排位，同时保持每条弹幕真实时间戳零错位。
 - **v0.4.5**：拆分为铺屏模式与正常右边缘滑入模式并记录已处理弹幕，消除快进/快退后偶发的画面中间弹幕闪现。
 - **v0.4.4**：对齐抖音原版 `danmu.js` 防碰撞机制（批量同步在屏真实 DOM 位置、悬停冻结所在轨道、视频缓冲同步暂停）。
@@ -86,7 +92,7 @@ node build.mjs       # 合并生成 douyin-bili-danmaku.user.js
 - **v0.3.1**：直接读取抖音原版 `duration` / `playRate`，使弹幕滚动速度与原版精确一致。
 - **v0.3.0**：复用抖音原版 `bulletCreateEl` 与 `.danmu` CSS 变量，100% 还原原版字体、阴影、表情与点赞图标。
 - **v0.2.0**：修复 `xgplayer` 开启 `reuse: true` 导致切页/弹窗后舞台容器丢失的问题，增加从 `player.danmaku.main.data` 同步数据的双保险。
-- **v0.1.0**：初版发布，实现 B 站同款 CSS `animation` 时间轴弹幕引擎与空格秒停秒播。
+- **v0.1.0**：初版发布，实现 CSS `animation` 时间轴弹幕引擎与空格秒停秒播。
 
 ## License
 

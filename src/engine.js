@@ -20,8 +20,8 @@ function formatDiggCount(n) {
   return String(n);
 }
 
-// ==================== B 站同款 CSS animation 时间轴弹幕引擎 ====================
-class BiliDanmakuEngine {
+// ==================== CSS animation 时间轴弹幕引擎 ====================
+class DanmakuEngine {
   constructor() {
     this.video = null;
     this.xgEl = null;
@@ -149,7 +149,7 @@ class BiliDanmakuEngine {
     muteNativeDanmakuRenderer(xgEl);
 
     const stage = document.createElement('div');
-    stage.className = 'dy-bili-dm-stage';
+    stage.className = 'dy-dm-stage';
     if (this.isPaused()) stage.classList.add('is-paused');
     // 事件委托：点击弹幕文字或右侧点赞按钮时，直接调用抖音原版点赞逻辑并同步本地缓存
     stage.addEventListener('click', (e) => this.handleStageClick(e));
@@ -500,7 +500,7 @@ class BiliDanmakuEngine {
 
     // 兜底：与抖音原版一致的字体 + 阴影 + 抖音内置点赞 SVG
     const wrap = document.createElement('div');
-    wrap.className = 'dy-bili-dm-fallback';
+    wrap.className = 'dy-dm-fallback';
     wrap.style.fontSize = `${nativeFontSizePx}px`;
     wrap.style.lineHeight = `${nativeFontSizePx}px`;
 
@@ -510,7 +510,7 @@ class BiliDanmakuEngine {
 
     if (item.showDigg && item.diggCount > 0) {
       const likeSpan = document.createElement('span');
-      likeSpan.className = 'dy-bili-dm-like';
+      likeSpan.className = 'dy-dm-like';
       likeSpan.innerHTML = `<svg viewBox="0 0 24 24"><use href="#svg-high-digg-like"></use></svg><span>${formatDiggCount(item.diggCount)}</span>`;
       wrap.appendChild(likeSpan);
     }
@@ -712,7 +712,7 @@ class BiliDanmakuEngine {
     const nodes = [];
     for (const item of batch) {
       const el = document.createElement('div');
-      el.className = 'dy-bili-dm-item';
+      el.className = 'dy-dm-item';
       el.style.fontSize = `${activeFontSize}px`;
       el.style.height = `${activeFontSize}px`;
       el.style.lineHeight = `${activeFontSize}px`;
@@ -722,7 +722,7 @@ class BiliDanmakuEngine {
 
       const inner = this.buildBulletInner(item, baseDur, activeFontSize);
       // 抖音原版钩子会按 user_id 自行标出「自己发的」，仅兜底样式需要手动描边
-      if (item.isSelf && inner.classList.contains('dy-bili-dm-fallback')) el.classList.add('is-self');
+      if (item.isSelf && inner.classList.contains('dy-dm-fallback')) el.classList.add('is-self');
       el.appendChild(inner);
 
       frag.appendChild(el);
@@ -794,4 +794,4 @@ class BiliDanmakuEngine {
   }
 }
 
-export const engine = new BiliDanmakuEngine();
+export const engine = new DanmakuEngine();
