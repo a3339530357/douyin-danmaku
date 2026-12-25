@@ -196,43 +196,33 @@ export function slurpFromPlayerDanmaku(xgEl, itemId) {
   if (!xgEl || !itemId) return;
   const dm = findPlayerDanmaku(xgEl);
   if (!dm || !dm.main) return;
+  const selfPost = dm.selfPost || {};
   const rawItems = [];
+  const collect = (d, id, start) => {
+    if (!d || !d.text) return;
+    const extra = d._ || {};
+    // 仅「自己刚发的临时弹幕」带 isDanmuAuthor；发送成功后抖音会在 dm.selfPost 记录 临时 id → 正式 id
+    const isLocalPost = Boolean(extra.isDanmuAuthor);
+    rawItems.push({
+      danmaku_id: id,
+      item_id: itemId,
+      user_id: d.user_id ?? '',
+      text: d.text,
+      offset_time: start ?? extra.offsetTime ?? 0,
+      digg_count: extra.diggCount ?? d.diggCount ?? 0,
+      show_digg: extra.showDigg ?? d.showDigg ?? false,
+      isAnchor: Boolean(extra.isAnchor),
+      isLike: Boolean(extra.isLike),
+      score: d.score ?? 0,
+      isLocalPost,
+      realId: isLocalPost ? selfPost[id] : undefined,
+    });
+  };
   if (Array.isArray(dm.main.data)) {
-    for (const d of dm.main.data) {
-      if (!d || !d.text) continue;
-      const extra = d._ || {};
-      rawItems.push({
-        danmaku_id: d.id,
-        item_id: itemId,
-        user_id: d.user_id ?? '',
-        text: d.text,
-        offset_time: d.start ?? extra.offsetTime ?? 0,
-        digg_count: extra.diggCount ?? d.diggCount ?? 0,
-        show_digg: extra.showDigg ?? d.showDigg ?? false,
-        isAnchor: Boolean(extra.isAnchor),
-        isLike: Boolean(extra.isLike),
-        score: d.score ?? 0,
-      });
-    }
+    for (const d of dm.main.data) if (d) collect(d, d.id, d.start);
   }
   if (Array.isArray(dm.main.queue)) {
-    for (const b of dm.main.queue) {
-      const opt = b && b.options;
-      if (!opt || !opt.text) continue;
-      const extra = opt._ || {};
-      rawItems.push({
-        danmaku_id: opt.id || b.id,
-        item_id: itemId,
-        user_id: opt.user_id ?? '',
-        text: opt.text,
-        offset_time: opt.start ?? b.start ?? extra.offsetTime ?? 0,
-        digg_count: extra.diggCount ?? 0,
-        show_digg: extra.showDigg ?? false,
-        isAnchor: Boolean(extra.isAnchor),
-        isLike: Boolean(extra.isLike),
-        score: opt.score ?? 0,
-      });
-    }
+    for (const b of dm.main.queue) if (b && b.options) collect(b.options, b.options.id || b.id, b.options.start ?? b.start);
   }
   if (rawItems.length > 0) {
     ingestDanmakuList(itemId, rawItems);

@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.8
+// @version      0.5.9
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播、默认画质优先超清 4K
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, instant Spacebar play/pause, and auto Ultra HD 4K default clarity
 // @author       BioBio
@@ -88,6 +88,10 @@
   function setNewDataListener(listener) {
     newDataListener = listener;
   }
+  var bulletRemovedListener = null;
+  function setBulletRemovedListener(listener) {
+    bulletRemovedListener = listener;
+  }
   function getBucket(itemId) {
     if (!itemId) return null;
     const key = String(itemId);
@@ -97,10 +101,51 @@
         const oldestKey = danmakuStore.keys().next().value;
         if (oldestKey) danmakuStore.delete(oldestKey);
       }
-      bucket = { byId: /* @__PURE__ */ new Map(), list: [], dirty: false };
+      bucket = { byId: /* @__PURE__ */ new Map(), list: [], dirty: false, aliases: /* @__PURE__ */ new Map(), rejected: /* @__PURE__ */ new Set(), rejectedTexts: [] };
       danmakuStore.set(key, bucket);
     }
     return bucket;
+  }
+  function findBullet(itemId, id) {
+    const bucket = danmakuStore.get(String(itemId));
+    if (!bucket) return null;
+    const key = String(id);
+    return bucket.byId.get(bucket.aliases.get(key) || key) || null;
+  }
+  function removeBullet(itemId, bucket, id) {
+    if (!bucket.byId.delete(id)) return;
+    bucket.dirty = true;
+    if (bulletRemovedListener) bulletRemovedListener(String(itemId), id);
+  }
+  function rejectLocalPost(itemId, text) {
+    const bucket = getBucket(itemId);
+    if (!bucket) return;
+    const target = Array.from(bucket.byId.values()).filter((b) => b.isLocalPost && !b.realId && b.text === text).pop();
+    if (target) {
+      bucket.rejected.add(target.id);
+      removeBullet(itemId, bucket, target.id);
+    } else {
+      bucket.rejectedTexts.push(text);
+    }
+  }
+  function settleLocalPost(itemId, bucket, raw, id) {
+    const realId = raw.realId ? String(raw.realId) : "";
+    if (realId) {
+      bucket.rejected.delete(id);
+      if (!bucket.aliases.has(realId)) {
+        bucket.aliases.set(realId, id);
+        removeBullet(itemId, bucket, realId);
+      }
+      const prev = bucket.byId.get(id);
+      if (prev) prev.realId = realId;
+      return true;
+    }
+    const textIdx = bucket.byId.has(id) ? -1 : bucket.rejectedTexts.indexOf(String(raw.text));
+    if (textIdx !== -1) {
+      bucket.rejectedTexts.splice(textIdx, 1);
+      bucket.rejected.add(id);
+    }
+    return !bucket.rejected.has(id);
   }
   function ingestDanmakuList(itemId, rawList) {
     if (!itemId || !Array.isArray(rawList) || rawList.length === 0) return;
@@ -108,9 +153,11 @@
     let added = 0;
     for (const raw of rawList) {
       if (!raw || !raw.text) continue;
-      const id = String(raw.danmaku_id || raw.danmakuId || `${raw.offset_time}_${raw.text}`);
+      const rawId = String(raw.danmaku_id || raw.danmakuId || `${raw.offset_time}_${raw.text}`);
+      const id = bucket.aliases.get(rawId) || rawId;
       const offsetMs = Number(raw.offset_time ?? raw.offsetTime ?? 0);
       if (!Number.isFinite(offsetMs) || offsetMs < 0) continue;
+      if (raw.isLocalPost && !settleLocalPost(itemId, bucket, raw, id)) continue;
       const diggCount = Number(raw.digg_count ?? raw.diggCount ?? 0) || 0;
       const score = Number(raw.score ?? 0) || 0;
       const showDigg = Boolean(raw.show_digg ?? raw.showDigg ?? false);
@@ -127,10 +174,12 @@
           isAnchor: Boolean(raw.isAnchor),
           isLike: Boolean(raw.isLike || raw.digg_type === 1 || raw.diggType === 1),
           score,
-          isSelf: Boolean(raw._isSelf)
+          isSelf: Boolean(raw.isLocalPost),
+          isLocalPost: Boolean(raw.isLocalPost),
+          realId: raw.realId ? String(raw.realId) : ""
         });
         added++;
-      } else if (diggCount > prev.diggCount) {
+      } else if (!prev.diggTouched && diggCount > prev.diggCount) {
         prev.diggCount = diggCount;
         prev.showDigg = Boolean(showDigg);
       }
@@ -309,43 +358,32 @@
     if (!xgEl || !itemId) return;
     const dm = findPlayerDanmaku(xgEl);
     if (!dm || !dm.main) return;
+    const selfPost = dm.selfPost || {};
     const rawItems = [];
+    const collect = (d, id, start) => {
+      if (!d || !d.text) return;
+      const extra = d._ || {};
+      const isLocalPost = Boolean(extra.isDanmuAuthor);
+      rawItems.push({
+        danmaku_id: id,
+        item_id: itemId,
+        user_id: d.user_id ?? "",
+        text: d.text,
+        offset_time: start ?? extra.offsetTime ?? 0,
+        digg_count: extra.diggCount ?? d.diggCount ?? 0,
+        show_digg: extra.showDigg ?? d.showDigg ?? false,
+        isAnchor: Boolean(extra.isAnchor),
+        isLike: Boolean(extra.isLike),
+        score: d.score ?? 0,
+        isLocalPost,
+        realId: isLocalPost ? selfPost[id] : void 0
+      });
+    };
     if (Array.isArray(dm.main.data)) {
-      for (const d of dm.main.data) {
-        if (!d || !d.text) continue;
-        const extra = d._ || {};
-        rawItems.push({
-          danmaku_id: d.id,
-          item_id: itemId,
-          user_id: d.user_id ?? "",
-          text: d.text,
-          offset_time: d.start ?? extra.offsetTime ?? 0,
-          digg_count: extra.diggCount ?? d.diggCount ?? 0,
-          show_digg: extra.showDigg ?? d.showDigg ?? false,
-          isAnchor: Boolean(extra.isAnchor),
-          isLike: Boolean(extra.isLike),
-          score: d.score ?? 0
-        });
-      }
+      for (const d of dm.main.data) if (d) collect(d, d.id, d.start);
     }
     if (Array.isArray(dm.main.queue)) {
-      for (const b of dm.main.queue) {
-        const opt = b && b.options;
-        if (!opt || !opt.text) continue;
-        const extra = opt._ || {};
-        rawItems.push({
-          danmaku_id: opt.id || b.id,
-          item_id: itemId,
-          user_id: opt.user_id ?? "",
-          text: opt.text,
-          offset_time: opt.start ?? b.start ?? extra.offsetTime ?? 0,
-          digg_count: extra.diggCount ?? 0,
-          show_digg: extra.showDigg ?? false,
-          isAnchor: Boolean(extra.isAnchor),
-          isLike: Boolean(extra.isLike),
-          score: opt.score ?? 0
-        });
-      }
+      for (const b of dm.main.queue) if (b && b.options) collect(b.options, b.options.id || b.id, b.options.start ?? b.start);
     }
     if (rawItems.length > 0) {
       ingestDanmakuList(itemId, rawItems);
@@ -388,7 +426,7 @@
       this.stage = null;
       this.itemId = null;
       this.lanes = [];
-      this.renderedIds = /* @__PURE__ */ new Set();
+      this.renderedEls = /* @__PURE__ */ new Map();
       this.handledIds = /* @__PURE__ */ new Set();
       this.lastEmitTime = null;
       this.lastSeekAt = 0;
@@ -597,7 +635,7 @@
       this.stage = null;
       this.itemId = null;
       this.lanes = [];
-      this.renderedIds.clear();
+      this.renderedEls.clear();
       this.handledIds.clear();
       this.lastEmitTime = null;
       this.lastRebuildTime = null;
@@ -724,9 +762,9 @@
       const badgeCountSpan = bulletBox.querySelector(".p6MyT64a span");
       if (badgeCountSpan) badgeCountSpan.textContent = formatted;
       if (this.itemId && danmuId) {
-        const bucket = danmakuStore.get(String(this.itemId));
-        const cached = bucket && bucket.byId.get(String(danmuId));
+        const cached = findBullet(this.itemId, danmuId);
         if (cached) {
+          cached.diggTouched = true;
           cached.isLike = nextIsLike;
           cached.diggCount = nextDigg;
           if (nextIsLike) cached.showDigg = true;
@@ -758,8 +796,8 @@
       if (typeof hook === "function") {
         try {
           const res = hook({
-            id: item.id,
-            danmakuId: item.id,
+            id: item.realId || item.id,
+            danmakuId: item.realId || item.id,
             text: item.text,
             start: item.offsetMs ?? Math.round(item.time * 1e3),
             duration: Math.round(baseDur * 1e3),
@@ -806,10 +844,16 @@
       const allowBackfill = this.isPaused() || this.stage.children.length === 0 && Date.now() - this.lastSeekAt < 1500;
       this.emitWindow(this.getCurrentTime(), { backfill: allowBackfill });
     }
+    onBulletRemoved(itemId, id) {
+      if (String(this.itemId) !== String(itemId)) return;
+      const el = this.renderedEls.get(id);
+      if (el) el.remove();
+      this.renderedEls.delete(id);
+    }
     clearStage() {
       if (this.stage) this.stage.textContent = "";
       this.lanes = [];
-      this.renderedIds.clear();
+      this.renderedEls.clear();
       this.handledIds.clear();
       this.lastEmitTime = null;
     }
@@ -930,13 +974,15 @@
       const nodes = [];
       for (const item of batch) {
         const el = document.createElement("div");
-        el.className = item.isSelf ? "dy-bili-dm-item is-self" : "dy-bili-dm-item";
+        el.className = "dy-bili-dm-item";
         el.style.fontSize = `${activeFontSize}px`;
         el.style.height = `${activeFontSize}px`;
         el.style.lineHeight = `${activeFontSize}px`;
         el.style.visibility = "hidden";
         el.style.animation = "none";
-        el.appendChild(this.buildBulletInner(item, baseDur, activeFontSize));
+        const inner = this.buildBulletInner(item, baseDur, activeFontSize);
+        if (item.isSelf && inner.classList.contains("dy-bili-dm-fallback")) el.classList.add("is-self");
+        el.appendChild(inner);
         frag.appendChild(el);
         nodes.push({ item, el });
       }
@@ -986,10 +1032,10 @@
         el.style.setProperty("--dur", `${remainDur.toFixed(3)}s`);
         el.style.animation = "";
         el.style.visibility = "visible";
-        this.renderedIds.add(item.id);
+        this.renderedEls.set(item.id, el);
         el.addEventListener("animationend", () => {
           el.remove();
-          this.renderedIds.delete(item.id);
+          this.renderedEls.delete(item.id);
         }, { once: true });
       }
     }
@@ -1022,10 +1068,23 @@
     return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/(get_v2|list)\b/.test(url);
   }
   function isDanmakuPostUrl(url) {
-    return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)\b/.test(url);
+    return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)(_v\d+)?\b/.test(url);
   }
   function isDanmakuConfGetUrl(url) {
     return typeof url === "string" && /\/aweme\/v\d+\/web\/danmaku\/conf\/get\b/.test(url);
+  }
+  function parsePostBody(body) {
+    const params = new URLSearchParams(typeof body === "string" || body instanceof URLSearchParams ? body : "");
+    return { itemId: params.get("item_id"), text: params.get("text") };
+  }
+  function isPostAccepted(xhr) {
+    if (xhr.status !== 200) return false;
+    try {
+      const json = xhr.responseType === "json" ? xhr.response : JSON.parse(xhr.responseText);
+      return json.status_code === 0;
+    } catch {
+      return false;
+    }
   }
   function installNetworkHooks() {
     const origXhrOpen = XMLHttpRequest.prototype.open;
@@ -1049,27 +1108,9 @@
           }
         });
       } else if (url && isDanmakuPostUrl(url)) {
-        this.addEventListener("load", function() {
-          try {
-            if (this.status !== 200) return;
-            const params = new URLSearchParams(typeof body === "string" ? body : "");
-            const text = params.get("text");
-            const itemId = params.get("item_id") || extractItemIdFromUrl(url);
-            const offsetTime = Number(params.get("offset_time") || 0);
-            if (text && itemId) {
-              ingestDanmakuList(itemId, [{
-                danmaku_id: `self_${Date.now()}`,
-                item_id: itemId,
-                text,
-                offset_time: offsetTime,
-                digg_count: 0,
-                show_digg: false,
-                score: 999999,
-                _isSelf: true
-              }]);
-            }
-          } catch {
-          }
+        this.addEventListener("loadend", function() {
+          const { itemId, text } = parsePostBody(body);
+          if (itemId && text && !isPostAccepted(this)) rejectLocalPost(itemId, text);
         });
       }
       return origXhrSend.call(this, body);
@@ -1135,6 +1176,7 @@
         }
       } catch {
       }
+      if (existing.done && existing.gearClarity) return;
       ss.setItem(MANUAL_SWITCH_KEY, JSON.stringify(Object.assign(existing, DEFAULT_4K_PREF)));
     } catch {
     }
@@ -1476,6 +1518,7 @@
   installStyle();
   installSearchCssFix();
   setNewDataListener((itemId) => engine.onNewData(itemId));
+  setBulletRemovedListener((itemId, id) => engine.onBulletRemoved(itemId, id));
   installNetworkHooks();
   installSpeedPanelListener();
   window.__DY_BILI_DM__ = { engine, store: danmakuStore };

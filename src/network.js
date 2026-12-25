@@ -1,6 +1,6 @@
 // ==================== 拦截抖音弹幕接口（XHR + fetch 兜底） ====================
 import { handleDanmakuConfResponseText } from './config.js';
-import { ingestDanmakuList } from './store.js';
+import { ingestDanmakuList, rejectLocalPost } from './store.js';
 
 function extractItemIdFromUrl(url) {
   try {
@@ -29,11 +29,27 @@ function isDanmakuGetUrl(url) {
 }
 
 function isDanmakuPostUrl(url) {
-  return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)\b/.test(url);
+  return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/(create|post|send)(_v\d+)?\b/.test(url);
 }
 
 function isDanmakuConfGetUrl(url) {
   return typeof url === 'string' && /\/aweme\/v\d+\/web\/danmaku\/conf\/get\b/.test(url);
+}
+
+function parsePostBody(body) {
+  const params = new URLSearchParams(typeof body === 'string' || body instanceof URLSearchParams ? body : '');
+  return { itemId: params.get('item_id'), text: params.get('text') };
+}
+
+// 抖音业务失败时 HTTP 仍是 200，必须看响应体里的 status_code
+function isPostAccepted(xhr) {
+  if (xhr.status !== 200) return false;
+  try {
+    const json = xhr.responseType === 'json' ? xhr.response : JSON.parse(xhr.responseText);
+    return json.status_code === 0;
+  } catch {
+    return false;
+  }
 }
 
 export function installNetworkHooks() {
@@ -61,26 +77,10 @@ export function installNetworkHooks() {
         }
       });
     } else if (url && isDanmakuPostUrl(url)) {
-      this.addEventListener('load', function () {
-        try {
-          if (this.status !== 200) return;
-          const params = new URLSearchParams(typeof body === 'string' ? body : '');
-          const text = params.get('text');
-          const itemId = params.get('item_id') || extractItemIdFromUrl(url);
-          const offsetTime = Number(params.get('offset_time') || 0);
-          if (text && itemId) {
-            ingestDanmakuList(itemId, [{
-              danmaku_id: `self_${Date.now()}`,
-              item_id: itemId,
-              text,
-              offset_time: offsetTime,
-              digg_count: 0,
-              show_digg: false,
-              score: 999999,
-              _isSelf: true,
-            }]);
-          }
-        } catch {}
+      // 发送成功的弹幕由抖音自己插入播放器内存，再经 slurpFromPlayerDanmaku 同步，这里只处理被拒的情况
+      this.addEventListener('loadend', function () {
+        const { itemId, text } = parsePostBody(body);
+        if (itemId && text && !isPostAccepted(this)) rejectLocalPost(itemId, text);
       });
     }
     return origXhrSend.call(this, body);

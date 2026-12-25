@@ -13,7 +13,7 @@ import {
   muteNativeDanmakuRenderer,
   slurpFromPlayerDanmaku,
 } from './player.js';
-import { danmakuStore, getSortedBullets } from './store.js';
+import { findBullet, getSortedBullets } from './store.js';
 
 function formatDiggCount(n) {
   if (n >= 10000) return `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万`;
@@ -30,7 +30,7 @@ class BiliDanmakuEngine {
     this.stage = null;
     this.itemId = null;
     this.lanes = []; // Array<Array<{ startWall, totalDur, width, stageW, el }>>
-    this.renderedIds = new Set();
+    this.renderedEls = new Map(); // Map<弹幕 id, 屏幕上的元素>
     this.handledIds = new Set(); // 已判定过的弹幕（含满轨跳过的），防止之后在屏幕中间凭空蹦出来
     this.lastEmitTime = null;
     this.lastSeekAt = 0;
@@ -275,7 +275,7 @@ class BiliDanmakuEngine {
     this.stage = null;
     this.itemId = null;
     this.lanes = [];
-    this.renderedIds.clear();
+    this.renderedEls.clear();
     this.handledIds.clear();
     this.lastEmitTime = null;
     this.lastRebuildTime = null;
@@ -431,9 +431,9 @@ class BiliDanmakuEngine {
 
     // 同步回写本地缓存池，快进快退后仍保留已赞状态与最新赞数
     if (this.itemId && danmuId) {
-      const bucket = danmakuStore.get(String(this.itemId));
-      const cached = bucket && bucket.byId.get(String(danmuId));
+      const cached = findBullet(this.itemId, danmuId);
       if (cached) {
+        cached.diggTouched = true;
         cached.isLike = nextIsLike;
         cached.diggCount = nextDigg;
         if (nextIsLike) cached.showDigg = true;
@@ -471,8 +471,8 @@ class BiliDanmakuEngine {
     if (typeof hook === 'function') {
       try {
         const res = hook({
-          id: item.id,
-          danmakuId: item.id,
+          id: item.realId || item.id,
+          danmakuId: item.realId || item.id,
           text: item.text,
           start: item.offsetMs ?? Math.round(item.time * 1000),
           duration: Math.round(baseDur * 1000),
@@ -529,10 +529,17 @@ class BiliDanmakuEngine {
     this.emitWindow(this.getCurrentTime(), { backfill: allowBackfill });
   }
 
+  onBulletRemoved(itemId, id) {
+    if (String(this.itemId) !== String(itemId)) return;
+    const el = this.renderedEls.get(id);
+    if (el) el.remove();
+    this.renderedEls.delete(id);
+  }
+
   clearStage() {
     if (this.stage) this.stage.textContent = '';
     this.lanes = [];
-    this.renderedIds.clear();
+    this.renderedEls.clear();
     this.handledIds.clear();
     this.lastEmitTime = null;
   }
@@ -705,7 +712,7 @@ class BiliDanmakuEngine {
     const nodes = [];
     for (const item of batch) {
       const el = document.createElement('div');
-      el.className = item.isSelf ? 'dy-bili-dm-item is-self' : 'dy-bili-dm-item';
+      el.className = 'dy-bili-dm-item';
       el.style.fontSize = `${activeFontSize}px`;
       el.style.height = `${activeFontSize}px`;
       el.style.lineHeight = `${activeFontSize}px`;
@@ -713,7 +720,10 @@ class BiliDanmakuEngine {
       el.style.visibility = 'hidden';
       el.style.animation = 'none';
 
-      el.appendChild(this.buildBulletInner(item, baseDur, activeFontSize));
+      const inner = this.buildBulletInner(item, baseDur, activeFontSize);
+      // 抖音原版钩子会按 user_id 自行标出「自己发的」，仅兜底样式需要手动描边
+      if (item.isSelf && inner.classList.contains('dy-bili-dm-fallback')) el.classList.add('is-self');
+      el.appendChild(inner);
 
       frag.appendChild(el);
       nodes.push({ item, el });
@@ -774,11 +784,11 @@ class BiliDanmakuEngine {
       el.style.animation = '';
       el.style.visibility = 'visible';
 
-      this.renderedIds.add(item.id);
+      this.renderedEls.set(item.id, el);
 
       el.addEventListener('animationend', () => {
         el.remove();
-        this.renderedIds.delete(item.id);
+        this.renderedEls.delete(item.id);
       }, { once: true });
     }
   }
