@@ -3,6 +3,7 @@ import { installSpeedPanelListener } from './config.js';
 import { engine } from './engine.js';
 import { installNetworkHooks } from './network.js';
 import { initDefault4KClarity } from './quality.js';
+import { installSearchCssFix } from './search-css.js';
 import { installSpaceHotkey } from './space.js';
 import { danmakuStore, setNewDataListener } from './store.js';
 import { installStyle } from './style.js';
@@ -10,6 +11,7 @@ import { startTracking } from './tracker.js';
 
 initDefault4KClarity();
 installStyle();
+installSearchCssFix();
 setNewDataListener((itemId) => engine.onNewData(itemId));
 installNetworkHooks();
 installSpeedPanelListener();

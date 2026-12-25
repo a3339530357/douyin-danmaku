@@ -52,6 +52,7 @@ node build.mjs       # 合并生成 douyin-bili-danmaku.user.js
 | `src/main.js` | 总入口，按顺序启动各部分 |
 | `src/quality.js` | 默认画质优先超清 4K |
 | `src/style.js` | 注入样式、隐藏原生弹幕层 |
+| `src/search-css.js` | 修复搜索页样式拖慢全站导致的掉帧 |
 | `src/store.js` | 弹幕缓存池 |
 | `src/network.js` | 拦截抖音弹幕接口 |
 | `src/config.js` | 读取弹幕设置（速度、区域、字号、透明度） |
@@ -62,6 +63,7 @@ node build.mjs       # 合并生成 douyin-bili-danmaku.user.js
 
 ## 更新日志
 
+- **v0.5.8**：修复鼠标移到顶部搜索框后，下滑视频与开关评论区持续掉帧的问题——抖音此时会预加载搜索页样式表，其中的 `:has(> :nth-child(n))` 规则会让任意元素插入都触发整页样式重算；脚本在非搜索页摘掉这类规则，进入搜索页时自动放回。
 - **v0.5.7**：修复搭配 Global Speed 等倍速插件在抖音新版 `.douyin-player` 上从 2 倍速切回 1 倍速后弹幕仍卡在 2 倍速的问题——不再依赖会被抖音倍速污染/卡死的原生 `forceDuration`，改为直接按抖音原版 1x 基准时长表（较慢 18s / 适中 14.4s / 较快 10.8s）结合服务端配置与面板档位精准驱动。
 - **v0.5.6**：新增默认画质优先「超清 4K」（替代原生默认「智能」）——在 `document-start` 写入抖音原生 `sessionStorage.MANUAL_SWITCH` 的 4K 偏好并拦截页面挂载时的清空复位，兼容 `.xgplayer` 与新版 `.douyin-player`；非 4K 视频由原版自动降级播放最高可用档位且不覆盖全局 4K 偏好，后续刷到 4K 视频直接 4K 起播，不影响用户手动改画质。
 - **v0.5.5**：弹幕保持 1x 恒定可读原速（不再随抖音倍速或 Global Speed 等倍速插件加速，切换倍速零闪屏），依赖 5 轨防重叠 + 高赞优先自然限流。

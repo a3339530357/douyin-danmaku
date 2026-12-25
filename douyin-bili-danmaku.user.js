@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.7
+// @version      0.5.8
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播、默认画质优先超清 4K
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, instant Spacebar play/pause, and auto Ultra HD 4K default clarity
 // @author       BioBio
@@ -1140,6 +1140,54 @@
     }
   }
 
+  // src/search-css.js
+  var SEARCH_CSS_SELECTOR = 'link[rel="stylesheet"][href*="routes-Search-keyword-route"]';
+  var COSTLY_HAS_RE = /:has\(\s*>\s*:nth-child/;
+  var removedRules = /* @__PURE__ */ new WeakMap();
+  function isSearchPage() {
+    return /\/search(\/|$)/.test(location.pathname);
+  }
+  function removeCostlyRules(sheet) {
+    if (removedRules.has(sheet)) return;
+    const rules = sheet.cssRules;
+    const removed = [];
+    for (let i = 0; i < rules.length; i++) {
+      if (COSTLY_HAS_RE.test(rules[i].selectorText || "")) {
+        removed.push({ index: i, cssText: rules[i].cssText });
+      }
+    }
+    for (let i = removed.length - 1; i >= 0; i--) sheet.deleteRule(removed[i].index);
+    removedRules.set(sheet, removed);
+  }
+  function restoreCostlyRules(sheet) {
+    const removed = removedRules.get(sheet);
+    if (!removed) return;
+    for (const { index, cssText } of removed) sheet.insertRule(cssText, index);
+    removedRules.delete(sheet);
+  }
+  function syncSearchCss() {
+    const links = document.querySelectorAll(SEARCH_CSS_SELECTOR);
+    if (!links.length) return;
+    const sync = isSearchPage() ? restoreCostlyRules : removeCostlyRules;
+    for (const link of links) {
+      if (!link.sheet) continue;
+      try {
+        sync(link.sheet);
+      } catch {
+      }
+    }
+  }
+  function installSearchCssFix() {
+    document.addEventListener(
+      "load",
+      (e) => {
+        if (e.target && e.target.tagName === "LINK") syncSearchCss();
+      },
+      true
+    );
+    setInterval(syncSearchCss, 350);
+  }
+
   // src/tracker.js
   function isOpaqueColor(bg) {
     if (!bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)") return false;
@@ -1426,6 +1474,7 @@
   // src/main.js
   initDefault4KClarity();
   installStyle();
+  installSearchCssFix();
   setNewDataListener((itemId) => engine.onNewData(itemId));
   installNetworkHooks();
   installSpeedPanelListener();
